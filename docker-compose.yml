@@ -45,7 +45,7 @@ services:
       - "-c"
       - "shared_buffers=${PG_SHARED_BUFFERS:-256MB}"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - ${DOCKER_VOL_ROOT:-/Users/shaynewsq/workplace/docker_vol/quantdinger}/postgres:/var/lib/postgresql/data
       - ./backend_api_python/migrations/init.sql:/docker-entrypoint-initdb.d/01-init.sql
     ports:
       - "${DB_PORT:-127.0.0.1:5432}:5432"
@@ -65,6 +65,8 @@ services:
     container_name: quantdinger-redis
     restart: unless-stopped
     command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - ${DOCKER_VOL_ROOT:-/Users/shaynewsq/workplace/docker_vol/quantdinger}/redis:/data
     ports:
       - "${REDIS_PORT:-127.0.0.1:6379}:6379"
     networks:
@@ -97,8 +99,8 @@ services:
     ports:
       - "${BACKEND_PORT:-127.0.0.1:5000}:5000"
     volumes:
-      - backend_logs:/app/logs
-      - backend_data:/app/data
+      - ${DOCKER_VOL_ROOT:-/Users/shaynewsq/workplace/docker_vol/quantdinger}/backend_logs:/app/logs
+      - ${DOCKER_VOL_ROOT:-/Users/shaynewsq/workplace/docker_vol/quantdinger}/backend_data:/app/data
       # Mount .env for runtime config and admin-panel updates
       - ./backend_api_python/.env:/app/.env
     environment:
@@ -160,14 +162,6 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-
-volumes:
-  postgres_data:
-    driver: local
-  backend_logs:
-    driver: local
-  backend_data:
-    driver: local
 
 networks:
   quantdinger-network:

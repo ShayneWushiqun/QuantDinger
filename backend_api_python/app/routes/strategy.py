@@ -1,6 +1,8 @@
 """
 Trading Strategy API Routes
 """
+from __future__ import annotations
+
 from flask import Blueprint, request, jsonify, g
 from datetime import datetime, timezone
 from typing import Optional

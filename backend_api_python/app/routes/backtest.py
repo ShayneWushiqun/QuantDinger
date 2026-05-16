@@ -1,6 +1,8 @@
 """
 Backtest API routes
 """
+from __future__ import annotations
+
 from flask import Blueprint, request, jsonify, g
 from datetime import datetime
 import calendar
@@ -825,4 +827,3 @@ def ai_analyze_backtest_runs():
         logger.error(f"ai_analyze_backtest_runs failed: {e}")
         logger.error(traceback.format_exc())
         return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
-
