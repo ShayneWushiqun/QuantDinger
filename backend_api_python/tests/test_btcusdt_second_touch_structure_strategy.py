@@ -61,12 +61,15 @@ def test_double_bottom_enters_on_second_touch_before_neckline_breakout():
         ("2026-05-17 21:30:00+08:00", 91.1, 94, 91.0, 93.0, 150),
     ])
 
-    signals = _run_strategy(df)
+    signals = _run_strategy(df, {
+        "rejection_exit_enabled": True,
+        "min_rejection_profit_pct": 0.004,
+    })
 
-    assert bool(signals["open_long"].iloc[9]) is True
+    assert bool(signals["open_long"].iloc[8]) is True
     assert int(signals["open_long"].sum()) == 1
     assert int(signals["open_short"].sum()) == 0
-    assert df["close"].iloc[9] < 98
+    assert df["close"].iloc[8] < 98
 
 
 def test_double_bottom_can_enter_outside_night_session_when_shape_is_clear():
@@ -84,9 +87,32 @@ def test_double_bottom_can_enter_outside_night_session_when_shape_is_clear():
         ("2026-05-17 12:30:00+08:00", 91.1, 94, 91.0, 93.0, 150),
     ])
 
-    signals = _run_strategy(df)
+    signals = _run_strategy(df, {
+        "rejection_exit_enabled": True,
+        "min_rejection_profit_pct": 0.004,
+    })
 
-    assert bool(signals["open_long"].iloc[9]) is True
+    assert bool(signals["open_long"].iloc[8]) is True
+
+
+def test_double_bottom_enters_on_retest_touch_bar_before_pivot_confirmation():
+    df = _df([
+        ("2026-05-17 10:00:00+08:00", 102, 103, 101, 102, 100),
+        ("2026-05-17 10:15:00+08:00", 102, 102, 98, 99, 110),
+        ("2026-05-17 10:30:00+08:00", 99, 100, 94, 95, 120),
+        ("2026-05-17 10:45:00+08:00", 95, 96, 89, 90, 130),
+        ("2026-05-17 11:00:00+08:00", 90, 94, 88, 92, 120),
+        ("2026-05-17 11:15:00+08:00", 92, 96, 91, 95, 100),
+        ("2026-05-17 11:30:00+08:00", 95, 98, 94, 97, 100),
+        ("2026-05-17 11:45:00+08:00", 97, 97, 92, 93, 100),
+        ("2026-05-17 12:00:00+08:00", 93, 94, 88.4, 90.5, 140),
+        ("2026-05-17 12:15:00+08:00", 90.5, 92, 90.2, 91.1, 150),
+        ("2026-05-17 12:30:00+08:00", 91.1, 94, 91.0, 93.0, 150),
+    ])
+
+    signals = _run_strategy(df, {"swing_right_bars": 1})
+
+    assert bool(signals["open_long"].iloc[8]) is True
 
 
 def test_double_bottom_requires_clear_middle_rebound():
@@ -123,9 +149,13 @@ def test_double_bottom_closes_when_first_low_buffer_breaks():
         ("2026-05-17 21:30:00+08:00", 91.1, 91.5, 87.8, 88.0, 160),
     ])
 
-    signals = _run_strategy(df, {"stop_buffer_pct": 0.001})
+    signals = _run_strategy(df, {
+        "stop_buffer_pct": 0.001,
+        "target_margin_return_pct": 0.0,
+        "rejection_exit_enabled": False,
+    })
 
-    assert bool(signals["open_long"].iloc[9]) is True
+    assert bool(signals["open_long"].iloc[8]) is True
     assert bool(signals["close_long"].iloc[10]) is True
 
 
@@ -184,9 +214,9 @@ def test_double_bottom_closes_at_margin_return_target():
         ("2026-05-17 21:30:00+08:00", 91.1, 93.2, 91.0, 92.5, 150),
     ])
 
-    signals = _run_strategy(df)
+    signals = _run_strategy(df, {"rejection_exit_enabled": False})
 
-    assert bool(signals["open_long"].iloc[9]) is True
+    assert bool(signals["open_long"].iloc[8]) is True
     assert bool(signals["close_long"].iloc[10]) is True
 
 
@@ -205,10 +235,13 @@ def test_double_bottom_closes_on_upper_wick_rejection_after_bounce():
         ("2026-05-17 21:30:00+08:00", 91.1, 92.5, 91.0, 91.5, 150),
     ])
 
-    signals = _run_strategy(df)
+    signals = _run_strategy(df, {
+        "rejection_exit_enabled": True,
+        "min_rejection_profit_pct": 0.004,
+    })
 
-    assert bool(signals["open_long"].iloc[9]) is True
-    assert bool(signals["close_long"].iloc[10]) is True
+    assert bool(signals["open_long"].iloc[8]) is True
+    assert bool(signals["close_long"].iloc[9]) is True
 
 
 def test_double_top_enters_on_second_touch_before_neckline_breakdown():
@@ -228,10 +261,10 @@ def test_double_top_enters_on_second_touch_before_neckline_breakdown():
 
     signals = _run_strategy(df)
 
-    assert bool(signals["open_short"].iloc[9]) is True
+    assert bool(signals["open_short"].iloc[8]) is True
     assert int(signals["open_short"].sum()) == 1
     assert int(signals["open_long"].sum()) == 0
-    assert df["close"].iloc[9] > 104
+    assert df["close"].iloc[8] > 104
 
 
 def test_double_top_skips_entry_when_structure_stop_is_too_far():

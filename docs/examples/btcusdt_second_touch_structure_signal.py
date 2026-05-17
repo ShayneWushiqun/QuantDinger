@@ -21,16 +21,17 @@ my_indicator_description = (
 # @param swing_left_bars int 1 左侧 pivot 确认 K 数
 # @param swing_right_bars int 1 右侧 pivot 确认 K 数
 # @param min_leg_bars int 4 两个顶/底之间的最小间隔
-# @param max_leg_bars int 32 两个顶/底之间的最大间隔,防止跨太久误配旧结构
+# @param max_leg_bars int 48 两个顶/底之间的最大间隔,默认允许约 12 小时结构
 # @param max_pattern_bars int 96 形态最大跨度
 # @param prior_trend_lookback_bars int 32 前置趋势检查窗口
 # @param min_prior_move_pct float 0.012 前置上涨/下跌最小幅度
-# @param level_tolerance_pct float 0.004 第二底/顶与第一底/顶的同级别允许偏差
+# @param level_tolerance_pct float 0.0025 第二底/顶与第一底/顶的同级别允许偏差
 # @param false_break_tolerance_pct float 0.001 第二底/顶允许轻微假破比例
 # @param second_touch_confirm_pct float 0.001 第二底/顶右侧确认最小反弹/回落比例
 # @param max_entry_distance_pct float 0.004 入场距离第二底/顶的最大比例,防止追高/追空
-# @param min_middle_rebound_pct float 0.015 W/M 中间反弹/回落的最小幅度
+# @param min_middle_rebound_pct float 0.012 W/M 中间反弹/回落的最小幅度
 # @param min_second_leg_retrace_pct float 0.6 第二次探底/探顶相对中间波动的最小回踩比例
+# @param early_touch_entry_enabled bool true 当前 K 线回踩/探顶触碰结构位后允许下一根开盘入场
 # @param use_night_filter bool false 是否只在东八区夜间寻找形态
 # @param volume_period int 20 成交量均线周期
 # @param min_retest_volume_multiplier float 1.0 第二底/顶确认时最低成交量倍数
@@ -41,16 +42,16 @@ my_indicator_description = (
 # @param stop_buffer_pct float 0.0003 结构止损缓冲比例
 # @param max_structural_risk_pct float 0.006 入场价到结构止损的最大价格风险
 # @param leverage_for_target int 50 用于把保证金收益目标折算成价格涨跌幅
-# @param target_margin_return_pct float 1.0 目标保证金收益,1.0 表示保证金翻倍
+# @param target_margin_return_pct float 0.0 目标保证金收益,0 表示不设固定止盈
 # @param max_hold_bars int 48 最大持仓 K 数
-# @param rejection_exit_enabled bool true 浮盈后遇到长影线拒绝则提前离场
-# @param min_rejection_profit_pct float 0.004 触发长影线离场前的最小浮盈价格比例
+# @param rejection_exit_enabled bool false 浮盈后遇到长影线拒绝则提前离场
+# @param min_rejection_profit_pct float 0.02 触发长影线离场前的最小浮盈价格比例
 # @param min_rejection_wick_range_pct float 0.45 长影线占整根 K 线的最小比例
 # @param min_rejection_wick_body_ratio float 1.5 长影线相对实体的最小倍数
 
 # === Platform defaults ===
 # 主要出场由 close_long/close_short 结构信号处理; 平台硬止损仅作为兜底保护。
-# @strategy stopLossPct 0.35
+# @strategy stopLossPct 1.0
 # @strategy takeProfitPct 0
 # @strategy entryPct 0.1
 # @strategy trailingEnabled false
@@ -75,16 +76,17 @@ def _param_bool(value, default=False):
 swing_left_bars = int(params.get("swing_left_bars", 1))
 swing_right_bars = int(params.get("swing_right_bars", 1))
 min_leg_bars = int(params.get("min_leg_bars", 4))
-max_leg_bars = int(params.get("max_leg_bars", 32))
+max_leg_bars = int(params.get("max_leg_bars", 48))
 max_pattern_bars = int(params.get("max_pattern_bars", 96))
 prior_trend_lookback_bars = int(params.get("prior_trend_lookback_bars", 32))
 min_prior_move_pct = float(params.get("min_prior_move_pct", 0.012))
-level_tolerance_pct = float(params.get("level_tolerance_pct", 0.004))
+level_tolerance_pct = float(params.get("level_tolerance_pct", 0.0025))
 false_break_tolerance_pct = float(params.get("false_break_tolerance_pct", 0.001))
 second_touch_confirm_pct = float(params.get("second_touch_confirm_pct", 0.001))
 max_entry_distance_pct = float(params.get("max_entry_distance_pct", 0.004))
-min_middle_rebound_pct = float(params.get("min_middle_rebound_pct", 0.015))
+min_middle_rebound_pct = float(params.get("min_middle_rebound_pct", 0.012))
 min_second_leg_retrace_pct = float(params.get("min_second_leg_retrace_pct", 0.6))
+early_touch_entry_enabled = _param_bool(params.get("early_touch_entry_enabled", True), True)
 use_night_filter = _param_bool(params.get("use_night_filter", False), False)
 volume_period = int(params.get("volume_period", 20))
 min_retest_volume_multiplier = float(params.get("min_retest_volume_multiplier", 1.0))
@@ -94,10 +96,10 @@ night_end_hour = int(params.get("night_end_hour", 3))
 stop_buffer_pct = float(params.get("stop_buffer_pct", 0.0003))
 max_structural_risk_pct = float(params.get("max_structural_risk_pct", 0.006))
 leverage_for_target = int(params.get("leverage_for_target", 50))
-target_margin_return_pct = float(params.get("target_margin_return_pct", 1.0))
+target_margin_return_pct = float(params.get("target_margin_return_pct", 0.0))
 max_hold_bars = int(params.get("max_hold_bars", 48))
-rejection_exit_enabled = _param_bool(params.get("rejection_exit_enabled", True), True)
-min_rejection_profit_pct = float(params.get("min_rejection_profit_pct", 0.004))
+rejection_exit_enabled = _param_bool(params.get("rejection_exit_enabled", False), False)
+min_rejection_profit_pct = float(params.get("min_rejection_profit_pct", 0.02))
 min_rejection_wick_range_pct = float(params.get("min_rejection_wick_range_pct", 0.45))
 min_rejection_wick_body_ratio = float(params.get("min_rejection_wick_body_ratio", 1.5))
 
@@ -230,6 +232,14 @@ def _has_lower_rejection(idx):
     )
 
 
+def _long_exit_target_hit(high_value):
+    return bool(target_price_pct > 0 and high_value >= active_target)
+
+
+def _short_exit_target_hit(low_value):
+    return bool(target_price_pct > 0 and low_value <= active_target)
+
+
 night_mask = _shanghai_night_mask(df)
 swing_lows = []
 swing_highs = []
@@ -274,7 +284,7 @@ for i in range(len(df)):
             and high_now >= entry_price * (1 + min_rejection_profit_pct)
             and _has_upper_rejection(i)
         )
-        if low_now <= active_stop or high_now >= active_target or reject_exit or i - entry_idx >= max_hold_bars:
+        if low_now <= active_stop or _long_exit_target_hit(high_now) or reject_exit or i - entry_idx >= max_hold_bars:
             close_long.iloc[i] = True
             position = None
             active_stop = np.nan
@@ -289,7 +299,7 @@ for i in range(len(df)):
             and low_now <= entry_price * (1 - min_rejection_profit_pct)
             and _has_lower_rejection(i)
         )
-        if high_now >= active_stop or low_now <= active_target or reject_exit or i - entry_idx >= max_hold_bars:
+        if high_now >= active_stop or _short_exit_target_hit(low_now) or reject_exit or i - entry_idx >= max_hold_bars:
             close_short.iloc[i] = True
             position = None
             active_stop = np.nan
@@ -301,6 +311,93 @@ for i in range(len(df)):
     if i <= swing_left_bars + swing_right_bars:
         continue
     if volume_s.iloc[i] < volume_ma.iloc[i] * min_retest_volume_multiplier:
+        continue
+
+    if early_touch_entry_enabled:
+        for low1_idx in reversed(swing_lows):
+            if i - low1_idx < min_leg_bars:
+                continue
+            if i - low1_idx > max_leg_bars:
+                continue
+            low1 = float(low_s.iloc[low1_idx])
+            low2 = low_now
+            if low2 < low1 * (1 - false_break_tolerance_pct):
+                continue
+            if not _near_level(low1, low2, level_tolerance_pct):
+                continue
+            if not _prior_down_move_ok(low1_idx):
+                continue
+            shape_ok, neckline = _double_bottom_shape_ok(low1_idx, i, low1, low2)
+            if not shape_ok:
+                continue
+            if close_now < low2 * (1 + second_touch_confirm_pct):
+                continue
+            if close_now > low2 * (1 + max_entry_distance_pct):
+                continue
+            pattern_id = ("touch", low1_idx, i, round(low1, 8), round(low2, 8))
+            if pattern_id == last_long_pattern:
+                continue
+            stop = min(low1, low2) * (1 - stop_buffer_pct)
+            if (close_now - stop) / max(close_now, 1e-12) > max_structural_risk_pct:
+                continue
+            target = close_now * (1 + target_price_pct) if target_price_pct > 0 else np.nan
+            open_long.iloc[i] = True
+            buy.iloc[i] = True
+            long_stop_line.iloc[i] = stop
+            target_line.iloc[i] = target
+            neckline_line.iloc[i] = neckline
+            position = "long"
+            entry_price = close_now
+            entry_idx = i + 1
+            active_stop = stop
+            active_target = target if target_price_pct > 0 else np.inf
+            last_long_pattern = pattern_id
+            break
+
+        if position == "long":
+            continue
+
+        for high1_idx in reversed(swing_highs):
+            if i - high1_idx < min_leg_bars:
+                continue
+            if i - high1_idx > max_leg_bars:
+                continue
+            high1 = float(high_s.iloc[high1_idx])
+            high2 = high_now
+            if high2 > high1 * (1 + false_break_tolerance_pct):
+                continue
+            if not _near_level(high1, high2, level_tolerance_pct):
+                continue
+            if not _prior_up_move_ok(high1_idx):
+                continue
+            shape_ok, neckline = _double_top_shape_ok(high1_idx, i, high1, high2)
+            if not shape_ok:
+                continue
+            if close_now > high2 * (1 - second_touch_confirm_pct):
+                continue
+            if close_now < high2 * (1 - max_entry_distance_pct):
+                continue
+            pattern_id = ("touch", high1_idx, i, round(high1, 8), round(high2, 8))
+            if pattern_id == last_short_pattern:
+                continue
+            stop = max(high1, high2) * (1 + stop_buffer_pct)
+            if (stop - close_now) / max(close_now, 1e-12) > max_structural_risk_pct:
+                continue
+            target = close_now * (1 - target_price_pct) if target_price_pct > 0 else np.nan
+            open_short.iloc[i] = True
+            sell.iloc[i] = True
+            short_stop_line.iloc[i] = stop
+            target_line.iloc[i] = target
+            neckline_line.iloc[i] = neckline
+            position = "short"
+            entry_price = close_now
+            entry_idx = i + 1
+            active_stop = stop
+            active_target = target if target_price_pct > 0 else -np.inf
+            last_short_pattern = pattern_id
+            break
+
+    if position is not None:
         continue
 
     recent_lows = [p for p in swing_lows if p < i and i - p <= max_pattern_bars]
@@ -335,7 +432,7 @@ for i in range(len(df)):
             stop = min(low1, low2) * (1 - stop_buffer_pct)
             if (close_now - stop) / max(close_now, 1e-12) > max_structural_risk_pct:
                 continue
-            target = close_now * (1 + target_price_pct)
+            target = close_now * (1 + target_price_pct) if target_price_pct > 0 else np.nan
             open_long.iloc[i] = True
             buy.iloc[i] = True
             long_stop_line.iloc[i] = stop
@@ -343,9 +440,9 @@ for i in range(len(df)):
             neckline_line.iloc[i] = neckline
             position = "long"
             entry_price = close_now
-            entry_idx = i
+            entry_idx = i + 1
             active_stop = stop
-            active_target = target
+            active_target = target if target_price_pct > 0 else np.inf
             last_long_pattern = pattern_id
             break
         if position == "long":
@@ -386,7 +483,7 @@ for i in range(len(df)):
             stop = max(high1, high2) * (1 + stop_buffer_pct)
             if (stop - close_now) / max(close_now, 1e-12) > max_structural_risk_pct:
                 continue
-            target = close_now * (1 - target_price_pct)
+            target = close_now * (1 - target_price_pct) if target_price_pct > 0 else np.nan
             open_short.iloc[i] = True
             sell.iloc[i] = True
             short_stop_line.iloc[i] = stop
@@ -394,9 +491,9 @@ for i in range(len(df)):
             neckline_line.iloc[i] = neckline
             position = "short"
             entry_price = close_now
-            entry_idx = i
+            entry_idx = i + 1
             active_stop = stop
-            active_target = target
+            active_target = target if target_price_pct > 0 else -np.inf
             last_short_pattern = pattern_id
             break
         if position == "short":
