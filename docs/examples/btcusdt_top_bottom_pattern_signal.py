@@ -4,7 +4,7 @@
 # ============================================================
 #
 # 设计边界:
-# - 第一版只做双底 / 双顶的 neckline 突破确认信号。
+# - 第一版只做双底 / 双顶的 neckline 突破 + 回踩确认信号。
 # - 三重底/三重顶、头肩顶/倒头肩底使用同一类 pivot/neckline 思路,
 #   但先不在本文件里启用自动识别,避免第一版过复杂。
 # - 只输出 buy/sell 信号; 不写交易所凭据,不直接下实盘单。
@@ -19,7 +19,7 @@
 
 my_indicator_name = "BTCUSDT 15m 顶底结构形态策略"
 my_indicator_description = (
-    "识别双底 neckline 突破做多、双顶 neckline 跌破做空。"
+    "识别双底 neckline 突破后回踩确认做多、双顶 neckline 跌破后回抽确认做空。"
     "第一版仅用于 signal/paper 研究,适配高杠杆小保证金的低频高质量思路。"
 )
 
@@ -41,6 +41,10 @@ my_indicator_description = (
 # @param macd_signal int 9 MACD 信号线
 # @param night_start_hour int 19 东八区夜间开始小时
 # @param night_end_hour int 3 东八区夜间结束小时
+# @param require_neckline_retest bool true 是否要求 neckline 突破后回踩确认
+# @param retest_max_bars int 8 突破后等待回踩确认的最大 K 数
+# @param retest_tolerance_pct float 0.002 回踩接近 neckline 的允许偏差
+# @param retest_fail_pct float 0.002 回踩失败/跌回 neckline 的失效偏差
 
 # === Staged-exit research parameters (execution layer must handle partial close) ===
 # @param first_take_profit_pct float 0.01 第一段止盈价格波动
@@ -58,17 +62,32 @@ my_indicator_description = (
 # @param triple_level_tolerance_pct float 0.006 三重顶底同级别允许偏差
 
 # === Platform risk defaults ===
-# @strategy stopLossPct 0.005
-# @strategy takeProfitPct 0.02
+# 注: QuantDinger 当前回测引擎按保证金盈亏百分比解释止盈止损。
+# 50x 下 0.5% 价格止损约等于 25% 保证金止损; 2% 价格止盈约等于 100% 保证金止盈。
+# @strategy stopLossPct 0.25
+# @strategy takeProfitPct 1.0
 # @strategy entryPct 0.1
 # @strategy trailingEnabled true
-# @strategy trailingStopPct 0.004
-# @strategy trailingActivationPct 0.008
+# @strategy trailingStopPct 0.2
+# @strategy trailingActivationPct 0.4
 # @strategy tradeDirection both
 
 df = df.copy()
 
 # === Read params ===
+def _param_bool(value, default=False):
+    if value is None:
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ["true", "1", "yes", "y", "on"]:
+        return True
+    if text in ["false", "0", "no", "n", "off"]:
+        return False
+    return bool(default)
+
+
 swing_left_bars = int(params.get("swing_left_bars", 1))
 swing_right_bars = int(params.get("swing_right_bars", 1))
 min_leg_bars = int(params.get("min_leg_bars", 4))
@@ -78,7 +97,7 @@ low_tolerance_pct = float(params.get("low_tolerance_pct", 0.005))
 high_tolerance_pct = float(params.get("high_tolerance_pct", 0.005))
 volume_period = int(params.get("volume_period", 20))
 volume_multiplier = float(params.get("volume_multiplier", 1.3))
-use_momentum_filter = bool(params.get("use_momentum_filter", True))
+use_momentum_filter = _param_bool(params.get("use_momentum_filter", True), True)
 rsi_period = int(params.get("rsi_period", 14))
 rsi_divergence_min = float(params.get("rsi_divergence_min", 0.0))
 macd_fast = int(params.get("macd_fast", 12))
@@ -86,6 +105,10 @@ macd_slow = int(params.get("macd_slow", 26))
 macd_signal = int(params.get("macd_signal", 9))
 night_start_hour = int(params.get("night_start_hour", 19))
 night_end_hour = int(params.get("night_end_hour", 3))
+require_neckline_retest = _param_bool(params.get("require_neckline_retest", True), True)
+retest_max_bars = int(params.get("retest_max_bars", 8))
+retest_tolerance_pct = float(params.get("retest_tolerance_pct", 0.002))
+retest_fail_pct = float(params.get("retest_fail_pct", 0.002))
 
 first_take_profit_pct = float(params.get("first_take_profit_pct", 0.01))
 first_take_profit_size_pct = float(params.get("first_take_profit_size_pct", 0.5))
@@ -106,6 +129,9 @@ min_leg_bars = max(2, min_leg_bars)
 max_pattern_bars = max(min_leg_bars + swing_left_bars + swing_right_bars + 1, max_pattern_bars)
 volume_period = max(1, volume_period)
 rsi_period = max(2, rsi_period)
+retest_max_bars = max(1, retest_max_bars)
+retest_tolerance_pct = max(0.0, retest_tolerance_pct)
+retest_fail_pct = max(0.0, retest_fail_pct)
 
 high_s = df["high"].astype(float)
 low_s = df["low"].astype(float)
@@ -204,6 +230,20 @@ pattern_stop = pd.Series(np.nan, index=df.index)
 
 last_buy_pattern = None
 last_sell_pattern = None
+pending_long = None
+pending_short = None
+
+
+def _long_metadata(neckline, support, close_now):
+    target = neckline + (neckline - support)
+    stop = min(support, close_now * (1 - hard_stop_pct))
+    return target, stop
+
+
+def _short_metadata(neckline, resistance, close_now):
+    target = neckline - (resistance - neckline)
+    stop = max(resistance, close_now * (1 + hard_stop_pct))
+    return target, stop
 
 for i in range(len(df)):
     confirmed_idx = i - swing_right_bars
@@ -217,11 +257,57 @@ for i in range(len(df)):
         continue
     if i <= swing_left_bars + swing_right_bars:
         continue
-    if volume_s.iloc[i] < volume_ma.iloc[i] * volume_multiplier:
-        continue
 
     close_now = float(close_s.iloc[i])
     close_prev = float(close_s.iloc[i - 1]) if i > 0 else close_now
+    volume_confirmed = volume_s.iloc[i] >= volume_ma.iloc[i] * volume_multiplier
+
+    if pending_long is not None:
+        neckline = float(pending_long["neckline"])
+        threshold = float(pending_long["threshold"])
+        if i - int(pending_long["break_idx"]) > retest_max_bars:
+            pending_long = None
+        elif close_now < neckline * (1 - retest_fail_pct):
+            pending_long = None
+        else:
+            if low_s.iloc[i] <= neckline * (1 + retest_tolerance_pct):
+                pending_long["retested"] = True
+            if bool(pending_long.get("retested")) and close_now > threshold and volume_confirmed:
+                pattern_id = pending_long["pattern_id"]
+                if pattern_id != last_buy_pattern:
+                    buy.iloc[i] = True
+                    long_neckline.iloc[i] = neckline
+                    target, stop = _long_metadata(neckline, float(pending_long["support"]), close_now)
+                    pattern_target.iloc[i] = target
+                    pattern_stop.iloc[i] = stop
+                    last_buy_pattern = pattern_id
+                pending_long = None
+
+    if pending_short is not None:
+        neckline = float(pending_short["neckline"])
+        threshold = float(pending_short["threshold"])
+        if i - int(pending_short["break_idx"]) > retest_max_bars:
+            pending_short = None
+        elif close_now > neckline * (1 + retest_fail_pct):
+            pending_short = None
+        else:
+            if high_s.iloc[i] >= neckline * (1 - retest_tolerance_pct):
+                pending_short["retested"] = True
+            if bool(pending_short.get("retested")) and close_now < threshold and volume_confirmed:
+                pattern_id = pending_short["pattern_id"]
+                if pattern_id != last_sell_pattern:
+                    sell.iloc[i] = True
+                    short_neckline.iloc[i] = neckline
+                    target, stop = _short_metadata(neckline, float(pending_short["resistance"]), close_now)
+                    pattern_target.iloc[i] = target
+                    pattern_stop.iloc[i] = stop
+                    last_sell_pattern = pattern_id
+                pending_short = None
+
+    if bool(buy.iloc[i]) or bool(sell.iloc[i]):
+        continue
+    if not volume_confirmed:
+        continue
 
     recent_lows = [p for p in swing_lows if p < i and i - p <= max_pattern_bars]
     for p2_pos in range(len(recent_lows) - 1, 0, -1):
@@ -239,12 +325,23 @@ for i in range(len(df)):
             if close_prev <= threshold and close_now > threshold and _momentum_ok_for_long(low1_idx, low2_idx):
                 pattern_id = (low1_idx, low2_idx, round(neckline, 8))
                 if pattern_id != last_buy_pattern:
-                    buy.iloc[i] = True
-                    long_neckline.iloc[i] = neckline
                     support = float(min(low_s.iloc[low1_idx], low_s.iloc[low2_idx]))
-                    pattern_target.iloc[i] = neckline + (neckline - support)
-                    pattern_stop.iloc[i] = min(support, close_now * (1 - hard_stop_pct))
-                    last_buy_pattern = pattern_id
+                    if require_neckline_retest:
+                        pending_long = {
+                            "break_idx": i,
+                            "neckline": neckline,
+                            "threshold": threshold,
+                            "support": support,
+                            "pattern_id": pattern_id,
+                            "retested": False,
+                        }
+                    else:
+                        buy.iloc[i] = True
+                        long_neckline.iloc[i] = neckline
+                        target, stop = _long_metadata(neckline, support, close_now)
+                        pattern_target.iloc[i] = target
+                        pattern_stop.iloc[i] = stop
+                        last_buy_pattern = pattern_id
                 break
         if bool(buy.iloc[i]):
             break
@@ -265,12 +362,23 @@ for i in range(len(df)):
             if close_prev >= threshold and close_now < threshold and _momentum_ok_for_short(high1_idx, high2_idx):
                 pattern_id = (high1_idx, high2_idx, round(neckline, 8))
                 if pattern_id != last_sell_pattern:
-                    sell.iloc[i] = True
-                    short_neckline.iloc[i] = neckline
                     resistance = float(max(high_s.iloc[high1_idx], high_s.iloc[high2_idx]))
-                    pattern_target.iloc[i] = neckline - (resistance - neckline)
-                    pattern_stop.iloc[i] = max(resistance, close_now * (1 + hard_stop_pct))
-                    last_sell_pattern = pattern_id
+                    if require_neckline_retest:
+                        pending_short = {
+                            "break_idx": i,
+                            "neckline": neckline,
+                            "threshold": threshold,
+                            "resistance": resistance,
+                            "pattern_id": pattern_id,
+                            "retested": False,
+                        }
+                    else:
+                        sell.iloc[i] = True
+                        short_neckline.iloc[i] = neckline
+                        target, stop = _short_metadata(neckline, resistance, close_now)
+                        pattern_target.iloc[i] = target
+                        pattern_stop.iloc[i] = stop
+                        last_sell_pattern = pattern_id
                 break
         if bool(sell.iloc[i]):
             break

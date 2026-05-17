@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build the first QuantDinger signal/paper strategy for BTCUSDT 15m double-bottom and double-top neckline breakouts.
+**Goal:** Build the first QuantDinger signal/paper strategy for BTCUSDT 15m double-bottom and double-top neckline breakout plus retest confirmation.
 
 **Architecture:** Add one self-contained indicator strategy example under `docs/examples/`. Add focused tests that execute the strategy through the existing `BacktestService._execute_indicator` path with synthetic OHLCV data. Keep executable pattern detection limited to double bottom/double top; triple top/bottom and head-and-shoulders remain documented extension patterns.
 
@@ -158,8 +158,8 @@ Create an indicator script that:
 - Declares all tunable parameters with `# @param`.
 - Declares signal/paper risk defaults with `# @strategy`.
 - Detects confirmed swing pivots without future leakage by only using pivots whose right-side confirmation bars already closed.
-- Emits `df["buy"]` for double-bottom neckline breakouts.
-- Emits `df["sell"]` for double-top neckline breakdowns.
+- Emits `df["buy"]` for double-bottom neckline breakout followed by a successful retest/reclaim.
+- Emits `df["sell"]` for double-top neckline breakdown followed by a failed retest/rejection.
 - Applies Asia/Shanghai `19:00-03:00` signal filter.
 - Draws neckline/target/stop reference plots and signal markers.
 
