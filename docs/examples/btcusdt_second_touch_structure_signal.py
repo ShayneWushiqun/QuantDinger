@@ -25,12 +25,15 @@ my_indicator_description = (
 # @param max_pattern_bars int 96 形态最大跨度
 # @param prior_trend_lookback_bars int 32 前置趋势检查窗口
 # @param min_prior_move_pct float 0.012 前置上涨/下跌最小幅度
-# @param level_tolerance_pct float 0.006 第二底/顶与第一底/顶的同级别允许偏差
+# @param level_tolerance_pct float 0.004 第二底/顶与第一底/顶的同级别允许偏差
 # @param false_break_tolerance_pct float 0.001 第二底/顶允许轻微假破比例
 # @param second_touch_confirm_pct float 0.001 第二底/顶右侧确认最小反弹/回落比例
-# @param max_entry_distance_pct float 0.01 入场距离第二底/顶的最大比例,防止追高/追空
+# @param max_entry_distance_pct float 0.004 入场距离第二底/顶的最大比例,防止追高/追空
+# @param min_middle_rebound_pct float 0.015 W/M 中间反弹/回落的最小幅度
+# @param min_second_leg_retrace_pct float 0.6 第二次探底/探顶相对中间波动的最小回踩比例
+# @param use_night_filter bool false 是否只在东八区夜间寻找形态
 # @param volume_period int 20 成交量均线周期
-# @param min_retest_volume_multiplier float 0.8 第二底/顶确认时最低成交量倍数
+# @param min_retest_volume_multiplier float 1.0 第二底/顶确认时最低成交量倍数
 # @param night_start_hour int 19 东八区夜间开始小时
 # @param night_end_hour int 3 东八区夜间结束小时
 
@@ -76,12 +79,15 @@ max_leg_bars = int(params.get("max_leg_bars", 32))
 max_pattern_bars = int(params.get("max_pattern_bars", 96))
 prior_trend_lookback_bars = int(params.get("prior_trend_lookback_bars", 32))
 min_prior_move_pct = float(params.get("min_prior_move_pct", 0.012))
-level_tolerance_pct = float(params.get("level_tolerance_pct", 0.006))
+level_tolerance_pct = float(params.get("level_tolerance_pct", 0.004))
 false_break_tolerance_pct = float(params.get("false_break_tolerance_pct", 0.001))
 second_touch_confirm_pct = float(params.get("second_touch_confirm_pct", 0.001))
-max_entry_distance_pct = float(params.get("max_entry_distance_pct", 0.01))
+max_entry_distance_pct = float(params.get("max_entry_distance_pct", 0.004))
+min_middle_rebound_pct = float(params.get("min_middle_rebound_pct", 0.015))
+min_second_leg_retrace_pct = float(params.get("min_second_leg_retrace_pct", 0.6))
+use_night_filter = _param_bool(params.get("use_night_filter", False), False)
 volume_period = int(params.get("volume_period", 20))
-min_retest_volume_multiplier = float(params.get("min_retest_volume_multiplier", 0.8))
+min_retest_volume_multiplier = float(params.get("min_retest_volume_multiplier", 1.0))
 night_start_hour = int(params.get("night_start_hour", 19))
 night_end_hour = int(params.get("night_end_hour", 3))
 
@@ -106,6 +112,8 @@ leverage_for_target = max(1, leverage_for_target)
 max_hold_bars = max(1, max_hold_bars)
 target_price_pct = max(0.0, target_margin_return_pct / leverage_for_target)
 max_structural_risk_pct = max(0.0, max_structural_risk_pct)
+min_middle_rebound_pct = max(0.0, min_middle_rebound_pct)
+min_second_leg_retrace_pct = max(0.0, min(1.0, min_second_leg_retrace_pct))
 min_rejection_profit_pct = max(0.0, min_rejection_profit_pct)
 min_rejection_wick_range_pct = max(0.0, min(1.0, min_rejection_wick_range_pct))
 min_rejection_wick_body_ratio = max(0.0, min_rejection_wick_body_ratio)
@@ -168,6 +176,34 @@ def _prior_up_move_ok(high_idx):
 def _near_level(v1, v2, tolerance_pct):
     base = max(abs(float(v1)), abs(float(v2)), 1e-12)
     return abs(float(v1) - float(v2)) <= base * tolerance_pct
+
+
+def _double_bottom_shape_ok(low1_idx, low2_idx, low1, low2):
+    if low2_idx - low1_idx <= 1:
+        return False, np.nan
+    neckline = float(high_s.iloc[low1_idx + 1:low2_idx].max())
+    bottom = min(low1, low2)
+    if (neckline - bottom) / max(bottom, 1e-12) < min_middle_rebound_pct:
+        return False, neckline
+    rebound = max(neckline - low1, 1e-12)
+    retrace = (neckline - low2) / rebound
+    if retrace < min_second_leg_retrace_pct:
+        return False, neckline
+    return True, neckline
+
+
+def _double_top_shape_ok(high1_idx, high2_idx, high1, high2):
+    if high2_idx - high1_idx <= 1:
+        return False, np.nan
+    neckline = float(low_s.iloc[high1_idx + 1:high2_idx].min())
+    top = max(high1, high2)
+    if (top - neckline) / max(top, 1e-12) < min_middle_rebound_pct:
+        return False, neckline
+    pullback = max(high1 - neckline, 1e-12)
+    retrace = (high2 - neckline) / pullback
+    if retrace < min_second_leg_retrace_pct:
+        return False, neckline
+    return True, neckline
 
 
 def _has_upper_rejection(idx):
@@ -260,7 +296,7 @@ for i in range(len(df)):
             active_target = np.nan
         continue
 
-    if not bool(night_mask.iloc[i]):
+    if use_night_filter and not bool(night_mask.iloc[i]):
         continue
     if i <= swing_left_bars + swing_right_bars:
         continue
@@ -286,6 +322,9 @@ for i in range(len(df)):
                 continue
             if not _prior_down_move_ok(low1_idx):
                 continue
+            shape_ok, neckline = _double_bottom_shape_ok(low1_idx, low2_idx, low1, low2)
+            if not shape_ok:
+                continue
             if close_now < low2 * (1 + second_touch_confirm_pct):
                 continue
             if close_now > low2 * (1 + max_entry_distance_pct):
@@ -297,7 +336,6 @@ for i in range(len(df)):
             if (close_now - stop) / max(close_now, 1e-12) > max_structural_risk_pct:
                 continue
             target = close_now * (1 + target_price_pct)
-            neckline = float(high_s.iloc[low1_idx:low2_idx + 1].max())
             open_long.iloc[i] = True
             buy.iloc[i] = True
             long_stop_line.iloc[i] = stop
@@ -335,6 +373,9 @@ for i in range(len(df)):
                 continue
             if not _prior_up_move_ok(high1_idx):
                 continue
+            shape_ok, neckline = _double_top_shape_ok(high1_idx, high2_idx, high1, high2)
+            if not shape_ok:
+                continue
             if close_now > high2 * (1 - second_touch_confirm_pct):
                 continue
             if close_now < high2 * (1 - max_entry_distance_pct):
@@ -346,7 +387,6 @@ for i in range(len(df)):
             if (stop - close_now) / max(close_now, 1e-12) > max_structural_risk_pct:
                 continue
             target = close_now * (1 - target_price_pct)
-            neckline = float(low_s.iloc[high1_idx:high2_idx + 1].min())
             open_short.iloc[i] = True
             sell.iloc[i] = True
             short_stop_line.iloc[i] = stop
