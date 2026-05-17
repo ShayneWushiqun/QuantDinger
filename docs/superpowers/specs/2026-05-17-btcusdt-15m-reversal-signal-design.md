@@ -9,6 +9,15 @@ The strategy looks for reversal opportunities on 15-minute BTCUSDT candles:
 - Long after oversold conditions, a long lower wick, and volume expansion.
 - Short after overbought conditions, a long upper wick, and volume expansion.
 
+The intended research profile is high-leverage, small-margin contract trading:
+
+- Example account size: 1000 USDT.
+- Example margin per trade: 100 USDT.
+- Example leverage: 50x, configured in QuantDinger UI/backtest settings, not in `# @strategy`.
+- Example notional exposure: 5000 USDT per 100 USDT margin.
+
+With this profile, BTCUSDT moving 1% in favor of the position produces about 50 USDT gross profit before fees and slippage. BTCUSDT moving 3% in favor produces about 150 USDT gross profit before fees and slippage. Stops must therefore be much tighter than low-leverage spot-style settings.
+
 ## Scope
 
 In scope:
@@ -67,6 +76,14 @@ Initial tunable defaults:
 - `ema_fast_period`: 20
 - `ema_slow_period`: 60
 - `trend_tolerance_pct`: 0.01
+- `first_take_profit_pct`: 0.01
+- `first_take_profit_size_pct`: 0.5
+- `second_take_profit_pct`: 0.02
+- `hard_stop_pct`: 0.005
+- `trailing_activation_pct`: 0.008
+- `trailing_stop_pct`: 0.004
+- `max_hold_bars`: 12
+- `liquidity_lookback`: 96
 
 These defaults are deliberately conservative enough for a first paper run. They are expected to change after backtests and sample review.
 
@@ -74,15 +91,46 @@ These defaults are deliberately conservative enough for a first paper run. They 
 
 The strategy declares platform defaults via `# @strategy`:
 
-- `entryPct`: 0.2
-- `stopLossPct`: 0.02
-- `takeProfitPct`: 0.05
+- `entryPct`: 0.1
+- `stopLossPct`: 0.005
+- `takeProfitPct`: 0.02
 - `trailingEnabled`: true
-- `trailingStopPct`: 0.015
-- `trailingActivationPct`: 0.03
+- `trailingStopPct`: 0.004
+- `trailingActivationPct`: 0.008
 - `tradeDirection`: both
 
 Leverage is not declared in `# @strategy`; QuantDinger handles leverage separately in the backtest/strategy UI.
+
+The platform-level `# @strategy` values represent protective defaults. The strategy design also tracks staged exits conceptually:
+
+- Take 50% profit when price moves 1% in favor.
+- Exit the remaining 50% when price moves 2% in favor.
+- If price moves sharply into a prior liquidity/supply/demand zone, exit the remaining position instead of waiting for a larger target.
+- If price moves 0.5% against the position, stop out.
+
+If QuantDinger's current strategy runtime cannot execute partial exits directly from indicator code, the first implementation should still expose these staged-exit parameters and document that actual partial close behavior must be handled by the paper/live execution layer before live use.
+
+## Exit Rules
+
+Long exit rules:
+
+- Hard stop: close the long if BTCUSDT trades about 0.5% below entry.
+- First take profit: close 50% of the long at about +1%.
+- Second take profit: close the remaining 50% at about +2%.
+- Trailing protection: after +0.8% unrealized profit, trail by about 0.4%.
+- Time failure: if the move does not develop within 12 candles, close the position.
+- Exhaustion exit: if price rallies into a recent high-volume resistance area or prior swing/liquidity zone, close the remaining long.
+- Failure exit: if price loses EMA20 and RSI falls back below the midline after entry, close the long.
+
+Short exit rules:
+
+- Hard stop: close the short if BTCUSDT trades about 0.5% above entry.
+- First take profit: close 50% of the short at about +1% favorable move.
+- Second take profit: close the remaining 50% at about +2% favorable move.
+- Trailing protection: after +0.8% unrealized profit, trail by about 0.4%.
+- Time failure: if the move does not develop within 12 candles, close the position.
+- Exhaustion exit: if price sells off into a recent high-volume support area or prior swing/liquidity zone, close the remaining short.
+- Failure exit: if price reclaims EMA20 and RSI rises back above the midline after entry, close the short.
 
 ## Data And Execution
 
