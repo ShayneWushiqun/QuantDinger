@@ -40,6 +40,10 @@ my_indicator_description = (
 # @param leverage_for_target int 50 用于把保证金收益目标折算成价格涨跌幅
 # @param target_margin_return_pct float 1.0 目标保证金收益,1.0 表示保证金翻倍
 # @param max_hold_bars int 48 最大持仓 K 数
+# @param rejection_exit_enabled bool true 浮盈后遇到长影线拒绝则提前离场
+# @param min_rejection_profit_pct float 0.004 触发长影线离场前的最小浮盈价格比例
+# @param min_rejection_wick_range_pct float 0.45 长影线占整根 K 线的最小比例
+# @param min_rejection_wick_body_ratio float 1.5 长影线相对实体的最小倍数
 
 # === Platform defaults ===
 # 主要出场由 close_long/close_short 结构信号处理; 平台硬止损仅作为兜底保护。
@@ -86,6 +90,10 @@ max_structural_risk_pct = float(params.get("max_structural_risk_pct", 0.006))
 leverage_for_target = int(params.get("leverage_for_target", 50))
 target_margin_return_pct = float(params.get("target_margin_return_pct", 1.0))
 max_hold_bars = int(params.get("max_hold_bars", 48))
+rejection_exit_enabled = _param_bool(params.get("rejection_exit_enabled", True), True)
+min_rejection_profit_pct = float(params.get("min_rejection_profit_pct", 0.004))
+min_rejection_wick_range_pct = float(params.get("min_rejection_wick_range_pct", 0.45))
+min_rejection_wick_body_ratio = float(params.get("min_rejection_wick_body_ratio", 1.5))
 
 swing_left_bars = max(1, swing_left_bars)
 swing_right_bars = max(1, swing_right_bars)
@@ -98,7 +106,11 @@ leverage_for_target = max(1, leverage_for_target)
 max_hold_bars = max(1, max_hold_bars)
 target_price_pct = max(0.0, target_margin_return_pct / leverage_for_target)
 max_structural_risk_pct = max(0.0, max_structural_risk_pct)
+min_rejection_profit_pct = max(0.0, min_rejection_profit_pct)
+min_rejection_wick_range_pct = max(0.0, min(1.0, min_rejection_wick_range_pct))
+min_rejection_wick_body_ratio = max(0.0, min_rejection_wick_body_ratio)
 
+open_s = df["open"].astype(float)
 high_s = df["high"].astype(float)
 low_s = df["low"].astype(float)
 close_s = df["close"].astype(float)
@@ -158,6 +170,30 @@ def _near_level(v1, v2, tolerance_pct):
     return abs(float(v1) - float(v2)) <= base * tolerance_pct
 
 
+def _has_upper_rejection(idx):
+    candle_range = float(high_s.iloc[idx] - low_s.iloc[idx])
+    if candle_range <= 0:
+        return False
+    body = abs(float(close_s.iloc[idx] - open_s.iloc[idx]))
+    upper_wick = float(high_s.iloc[idx] - max(open_s.iloc[idx], close_s.iloc[idx]))
+    return bool(
+        upper_wick / candle_range >= min_rejection_wick_range_pct
+        and upper_wick >= body * min_rejection_wick_body_ratio
+    )
+
+
+def _has_lower_rejection(idx):
+    candle_range = float(high_s.iloc[idx] - low_s.iloc[idx])
+    if candle_range <= 0:
+        return False
+    body = abs(float(close_s.iloc[idx] - open_s.iloc[idx]))
+    lower_wick = float(min(open_s.iloc[idx], close_s.iloc[idx]) - low_s.iloc[idx])
+    return bool(
+        lower_wick / candle_range >= min_rejection_wick_range_pct
+        and lower_wick >= body * min_rejection_wick_body_ratio
+    )
+
+
 night_mask = _shanghai_night_mask(df)
 swing_lows = []
 swing_highs = []
@@ -197,7 +233,12 @@ for i in range(len(df)):
     if position == "long":
         long_stop_line.iloc[i] = active_stop
         target_line.iloc[i] = active_target
-        if low_now <= active_stop or high_now >= active_target or i - entry_idx >= max_hold_bars:
+        reject_exit = (
+            rejection_exit_enabled
+            and high_now >= entry_price * (1 + min_rejection_profit_pct)
+            and _has_upper_rejection(i)
+        )
+        if low_now <= active_stop or high_now >= active_target or reject_exit or i - entry_idx >= max_hold_bars:
             close_long.iloc[i] = True
             position = None
             active_stop = np.nan
@@ -207,7 +248,12 @@ for i in range(len(df)):
     if position == "short":
         short_stop_line.iloc[i] = active_stop
         target_line.iloc[i] = active_target
-        if high_now >= active_stop or low_now <= active_target or i - entry_idx >= max_hold_bars:
+        reject_exit = (
+            rejection_exit_enabled
+            and low_now <= entry_price * (1 - min_rejection_profit_pct)
+            and _has_lower_rejection(i)
+        )
+        if high_now >= active_stop or low_now <= active_target or reject_exit or i - entry_idx >= max_hold_bars:
             close_short.iloc[i] = True
             position = None
             active_stop = np.nan

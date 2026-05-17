@@ -89,6 +89,39 @@ class BacktestService:
 
     ENGINE_VERSION = 'strategy-backtest-v1'
 
+    @staticmethod
+    def _normalize_strategy_config(strategy_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Accept legacy flat @strategy keys and the newer nested backtest config."""
+        if not isinstance(strategy_config, dict):
+            return {}
+
+        cfg = dict(strategy_config)
+        risk_cfg = dict(cfg.get('risk') or {})
+        position_cfg = dict(cfg.get('position') or {})
+        trailing_cfg = dict(risk_cfg.get('trailing') or {})
+
+        if 'stopLossPct' in cfg and 'stopLossPct' not in risk_cfg:
+            risk_cfg['stopLossPct'] = cfg.get('stopLossPct')
+        if 'takeProfitPct' in cfg and 'takeProfitPct' not in risk_cfg:
+            risk_cfg['takeProfitPct'] = cfg.get('takeProfitPct')
+        if 'entryPct' in cfg and 'entryPct' not in position_cfg:
+            position_cfg['entryPct'] = cfg.get('entryPct')
+
+        if 'trailingEnabled' in cfg and 'enabled' not in trailing_cfg:
+            trailing_cfg['enabled'] = cfg.get('trailingEnabled')
+        if 'trailingStopPct' in cfg and 'pct' not in trailing_cfg:
+            trailing_cfg['pct'] = cfg.get('trailingStopPct')
+        if 'trailingActivationPct' in cfg and 'activationPct' not in trailing_cfg:
+            trailing_cfg['activationPct'] = cfg.get('trailingActivationPct')
+
+        if trailing_cfg:
+            risk_cfg['trailing'] = trailing_cfg
+        if risk_cfg:
+            cfg['risk'] = risk_cfg
+        if position_cfg:
+            cfg['position'] = position_cfg
+        return cfg
+
     def __init__(self):
         self._storage_schema_ready = False
 
@@ -504,7 +537,7 @@ class BacktestService:
         """
         # Get execution timeframe
         exec_tf, precision_info = self.get_execution_timeframe(start_date, end_date, market)
-        cfg = strategy_config or {}
+        cfg = self._normalize_strategy_config(strategy_config)
         exec_cfg = cfg.get('execution') or {}
         scale_cfg = cfg.get('scale') or {}
         signal_timing = str(exec_cfg.get('signalTiming') or 'next_bar_open').strip().lower()
@@ -2539,6 +2572,7 @@ class BacktestService:
             f"signals open_long={ol} close_long={cl} open_short={os_} close_short={cs}, "
             f"direction={trade_direction}"
         )
+        strategy_config = self._normalize_strategy_config(strategy_config)
         return self._simulate_trading_new_format(df, norm, initial_capital, commission, slippage, leverage, trade_direction, strategy_config)
 
     def _simulate_trading_new_format(
@@ -2575,7 +2609,7 @@ class BacktestService:
         position_batches = []  # Store each position batch: [{'price': xxx, 'amount': xxx}, ...]
 
         # --- Strategy config: signals + parameters = strategy (sent from BacktestModal as strategyConfig) ---
-        cfg = strategy_config or {}
+        cfg = self._normalize_strategy_config(strategy_config)
         exec_cfg = cfg.get('execution') or {}
         # Signal confirmation / execution timing:
         # - bar_close: execute on the same bar close (more aggressive)
@@ -5146,4 +5180,3 @@ class BacktestService:
             'equityCurve': cleaned_curve,
             'trades': cleaned_trades
         }
-
