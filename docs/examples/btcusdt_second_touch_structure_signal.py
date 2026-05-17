@@ -21,6 +21,7 @@ my_indicator_description = (
 # @param swing_left_bars int 1 左侧 pivot 确认 K 数
 # @param swing_right_bars int 1 右侧 pivot 确认 K 数
 # @param min_leg_bars int 4 两个顶/底之间的最小间隔
+# @param max_leg_bars int 32 两个顶/底之间的最大间隔,防止跨太久误配旧结构
 # @param max_pattern_bars int 96 形态最大跨度
 # @param prior_trend_lookback_bars int 32 前置趋势检查窗口
 # @param min_prior_move_pct float 0.012 前置上涨/下跌最小幅度
@@ -67,6 +68,7 @@ def _param_bool(value, default=False):
 swing_left_bars = int(params.get("swing_left_bars", 1))
 swing_right_bars = int(params.get("swing_right_bars", 1))
 min_leg_bars = int(params.get("min_leg_bars", 4))
+max_leg_bars = int(params.get("max_leg_bars", 32))
 max_pattern_bars = int(params.get("max_pattern_bars", 96))
 prior_trend_lookback_bars = int(params.get("prior_trend_lookback_bars", 32))
 min_prior_move_pct = float(params.get("min_prior_move_pct", 0.012))
@@ -88,6 +90,7 @@ max_hold_bars = int(params.get("max_hold_bars", 48))
 swing_left_bars = max(1, swing_left_bars)
 swing_right_bars = max(1, swing_right_bars)
 min_leg_bars = max(2, min_leg_bars)
+max_leg_bars = max(min_leg_bars, max_leg_bars)
 max_pattern_bars = max(min_leg_bars + swing_left_bars + swing_right_bars + 1, max_pattern_bars)
 prior_trend_lookback_bars = max(4, prior_trend_lookback_bars)
 volume_period = max(1, volume_period)
@@ -227,6 +230,8 @@ for i in range(len(df)):
             low1_idx = recent_lows[p1_pos]
             if low2_idx - low1_idx < min_leg_bars:
                 continue
+            if low2_idx - low1_idx > max_leg_bars:
+                continue
             low1 = float(low_s.iloc[low1_idx])
             low2 = float(low_s.iloc[low2_idx])
             if low2 < low1 * (1 - false_break_tolerance_pct):
@@ -273,6 +278,8 @@ for i in range(len(df)):
         for p1_pos in range(p2_pos - 1, -1, -1):
             high1_idx = recent_highs[p1_pos]
             if high2_idx - high1_idx < min_leg_bars:
+                continue
+            if high2_idx - high1_idx > max_leg_bars:
                 continue
             high1 = float(high_s.iloc[high1_idx])
             high2 = float(high_s.iloc[high2_idx])
