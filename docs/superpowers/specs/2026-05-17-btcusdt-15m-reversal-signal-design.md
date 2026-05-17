@@ -1,4 +1,4 @@
-# BTCUSDT 15m W-Bottom / M-Top Signal Strategy Design
+# BTCUSDT 15m Top/Bottom Pattern Signal Strategy Design
 
 ## Goal
 
@@ -8,6 +8,8 @@ The strategy looks for higher-quality structural reversal opportunities on 15-mi
 
 - Long after a confirmed W-bottom structure.
 - Short after a confirmed M-top structure.
+- Long after a confirmed triple-bottom or inverse head-and-shoulders structure.
+- Short after a confirmed triple-top or head-and-shoulders structure.
 
 This replaces the earlier single-candle lower-wick/upper-wick reversal idea. Long wicks with high volume can still appear inside strong continuation trends, so they should be treated only as supporting evidence inside a larger W/M structure, not as direct entries.
 
@@ -43,9 +45,17 @@ Out of scope:
 
 ## Strategy Logic
 
-The first version uses a W-bottom / M-top structure model.
+The first version uses a top/bottom pattern model inspired by the Simple Trading Book diagrams supplied during review. All supported patterns share the same trading principle:
 
-W-bottom long setup:
+- Wait for the reversal structure to complete.
+- Identify the neckline/support/resistance line.
+- Enter only after a confirmed neckline break or a clean retest.
+- Place the stop outside the right-side structure.
+- Use measured-move targets plus the strategy's staged profit-taking rules.
+
+The first implementation should support double bottom and double top first because they are the simplest and closest to the existing W/M design. Triple bottom/top and head-and-shoulders variants can use the same pivot engine and be added as extensions without changing the trade management model.
+
+### Double Bottom / W-Bottom Long
 
 - Identify a first swing low (`low1`).
 - Identify a rebound high between the two lows. This is the long neckline.
@@ -55,8 +65,10 @@ W-bottom long setup:
 - MACD bearish momentum should be fading around the second low.
 - Entry requires confirmation: close above the neckline, or a successful pullback/retest of the neckline after breakout.
 - Breakout should happen with volume above recent average.
+- Initial stop sits below `low2` or below the pattern support zone with a small buffer.
+- Pattern target is the neckline plus the pattern height: `neckline + (neckline - min(low1, low2))`.
 
-M-top short setup:
+### Double Top / M-Top Short
 
 - Identify a first swing high (`high1`).
 - Identify a pullback low between the two highs. This is the short neckline.
@@ -66,11 +78,51 @@ M-top short setup:
 - MACD bullish momentum should be fading around the second high.
 - Entry requires confirmation: close below the neckline, or a failed retest of the neckline after breakdown.
 - Breakdown should happen with volume above recent average.
+- Initial stop sits above `high2` or above the pattern resistance zone with a small buffer.
+- Pattern target is the neckline minus the pattern height: `neckline - (max(high1, high2) - neckline)`.
+
+### Triple Bottom Long
+
+- Identify three swing lows clustered around the same support zone.
+- The lows should be separated by meaningful rebounds, not consecutive noise candles.
+- The rebounds define a resistance/neckline zone.
+- Entry requires close above the neckline/resistance zone, or a successful retest after breakout.
+- Initial stop sits below the third low/support zone with a small buffer.
+- Pattern target uses the support-to-neckline height projected upward.
+
+### Triple Top Short
+
+- Identify three swing highs clustered around the same resistance zone.
+- The highs should be separated by meaningful pullbacks, not consecutive noise candles.
+- The pullbacks define a support/neckline zone.
+- Entry requires close below the neckline/support zone, or a failed retest after breakdown.
+- Initial stop sits above the third high/resistance zone with a small buffer.
+- Pattern target uses the neckline-to-resistance height projected downward.
+
+### Head And Shoulders Short
+
+- Identify left shoulder, head, and right shoulder as three swing highs.
+- The head must be meaningfully higher than both shoulders.
+- The right shoulder should fail below or near the left shoulder high.
+- The two pullback lows around the head define the neckline.
+- Entry requires close below the neckline, or a failed retest after breakdown.
+- Initial stop sits above the right shoulder with a small buffer. For high-leverage paper/live use, the hard-stop cap still applies.
+- Pattern target uses the head-to-neckline height projected downward.
+
+### Inverse Head And Shoulders Long
+
+- Identify left shoulder, head, and right shoulder as three swing lows.
+- The head must be meaningfully lower than both shoulders.
+- The right shoulder should hold above or near the left shoulder low.
+- The two rebound highs around the head define the neckline.
+- Entry requires close above the neckline, or a successful retest after breakout.
+- Initial stop sits below the right shoulder with a small buffer. For high-leverage paper/live use, the hard-stop cap still applies.
+- Pattern target uses the neckline-to-head height projected upward.
 
 Signal de-duplication:
 
-- `buy` only fires on the first confirmed W-bottom breakout/retest.
-- `sell` only fires on the first confirmed M-top breakdown/retest.
+- `buy` only fires on the first confirmed bullish pattern breakout/retest.
+- `sell` only fires on the first confirmed bearish pattern breakdown/retest.
 
 Time-of-day filter:
 
@@ -91,6 +143,9 @@ Initial tunable defaults:
 - `neckline_break_buffer_pct`: 0.001
 - `low_tolerance_pct`: 0.005
 - `high_tolerance_pct`: 0.005
+- `shoulder_tolerance_pct`: 0.008
+- `head_prominence_pct`: 0.008
+- `triple_level_tolerance_pct`: 0.006
 - `rsi_divergence_min`: 0.0
 - `volume_period`: 20
 - `volume_multiplier`: 1.3
@@ -140,20 +195,22 @@ Long exit rules:
 - Hard stop: close the long if BTCUSDT trades about 0.5% below entry.
 - First take profit: close 50% of the long at about +1%.
 - Second take profit: close the remaining 50% at about +2%.
+- Pattern target exit: if the measured-move target is reached before the fixed second target, exit the remaining position.
 - Trailing protection: after +0.8% unrealized profit, trail by about 0.4%.
 - Time failure: if the move does not develop within 24-32 candles, close the position.
 - Exhaustion exit: if price rallies into a recent high-volume resistance area or prior swing/liquidity zone, close the remaining long.
-- Failure exit: if price falls back below the W-bottom neckline after breakout, close the long.
+- Failure exit: if price falls back below the bullish pattern neckline after breakout, close the long.
 
 Short exit rules:
 
 - Hard stop: close the short if BTCUSDT trades about 0.5% above entry.
 - First take profit: close 50% of the short at about +1% favorable move.
 - Second take profit: close the remaining 50% at about +2% favorable move.
+- Pattern target exit: if the measured-move target is reached before the fixed second target, exit the remaining position.
 - Trailing protection: after +0.8% unrealized profit, trail by about 0.4%.
 - Time failure: if the move does not develop within 24-32 candles, close the position.
 - Exhaustion exit: if price sells off into a recent high-volume support area or prior swing/liquidity zone, close the remaining short.
-- Failure exit: if price reclaims the M-top neckline after breakdown, close the short.
+- Failure exit: if price reclaims the bearish pattern neckline after breakdown, close the short.
 
 ## Data And Execution
 
@@ -187,7 +244,8 @@ Success criteria:
 
 - The strategy code parses cleanly.
 - `buy` and `sell` columns are boolean series.
-- Long signals require confirmed W-bottom neckline breakout or retest.
-- Short signals require confirmed M-top neckline breakdown or failed retest.
+- Long signals require confirmed bullish pattern neckline breakout or retest.
+- Short signals require confirmed bearish pattern neckline breakdown or failed retest.
+- The first implementation can limit executable detection to double bottom and double top, while documenting triple bottom/top and head-and-shoulders as extension patterns.
 - Signals only fire inside the Asia/Shanghai `19:00-03:00` trading window.
 - No live order path is touched.
