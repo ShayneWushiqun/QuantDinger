@@ -71,14 +71,16 @@ class FundamentalDataService:
     def enrich_frame(self, *, market: str, symbol: str, frame: pd.DataFrame) -> pd.DataFrame:
         if frame.empty or not market or not symbol:
             return frame
+        enriched = frame.copy()
+        if market == "CNStock":
+            enriched = self._enrich_cnstock_daily_basic(symbol=symbol, frame=enriched)
         try:
-            rows = self._load_rows(market, symbol, frame.index.max())
+            rows = self._load_rows(market, symbol, enriched.index.max())
         except Exception as exc:
             logger.warning("fundamental point-in-time load failed market=%s symbol=%s: %s", market, symbol, exc)
-            return frame
+            return enriched
         if not rows:
-            return frame
-        enriched = frame.copy()
+            return enriched
         dates = pd.DatetimeIndex(enriched.index).normalize()
         observations = pd.DataFrame(rows)
         observations["available_at"] = pd.to_datetime(observations["available_at"])
@@ -93,6 +95,47 @@ class FundamentalDataService:
         )
         enriched["market_cap"] = pd.to_numeric(enriched["market_cap"], errors="coerce").fillna(derived_market_cap)
         return enriched
+
+    @staticmethod
+    def _enrich_cnstock_daily_basic(*, symbol: str, frame: pd.DataFrame) -> pd.DataFrame:
+        try:
+            from app.services.cnstock_data_repository import CNStockDataRepository
+
+            rows = CNStockDataRepository().load_daily_basic(
+                symbol=symbol,
+                end_date=pd.Timestamp(frame.index.max()).date(),
+            )
+        except Exception as exc:
+            logger.debug("A-share daily-basic cache unavailable symbol=%s: %s", symbol, exc)
+            return frame
+        if not rows:
+            return frame
+        observations = pd.DataFrame(rows)
+        observations["trade_date"] = pd.to_datetime(observations["trade_date"])
+        observations = observations.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
+        observations = observations.set_index("trade_date")
+        dates = pd.DatetimeIndex(frame.index).normalize()
+        output = frame.copy()
+        mappings = {
+            "pe_ratio": ("pe_ttm", "pe"),
+            "pb_ratio": ("pb",),
+            "shares_outstanding": ("total_share",),
+            "market_cap": ("total_mv",),
+            "turnover_rate": ("turnover_rate",),
+            "turnover_rate_free_float": ("turnover_rate_f",),
+            "volume_ratio": ("volume_ratio",),
+            "dividend_yield": ("dv_ttm", "dv_ratio"),
+            "circulating_market_cap": ("circ_mv",),
+        }
+        for target, candidates in mappings.items():
+            values = pd.Series(index=observations.index, dtype="float64")
+            for candidate in candidates:
+                if candidate not in observations.columns:
+                    continue
+                candidate_values = pd.to_numeric(observations[candidate], errors="coerce")
+                values = values.fillna(candidate_values)
+            output[target] = values.reindex(dates, method="ffill").to_numpy()
+        return output
 
     @staticmethod
     def _load_rows(market: str, symbol: str, end: Any) -> list[dict]:

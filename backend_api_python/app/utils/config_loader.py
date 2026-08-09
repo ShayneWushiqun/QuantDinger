@@ -193,6 +193,7 @@ def load_addon_config() -> Dict[str, Any]:
         ('TUSHARE_MIN_INTERVAL', 'tushare.min_interval', 'float'),
         ('TUSHARE_ADJ', 'tushare.adj', 'string'),
         ('TUSHARE_ENABLED', 'tushare.enabled', 'bool'),
+        ('CN_STOCK_LOCAL_CACHE_ENABLED', 'cnstock.local_cache_enabled', 'bool'),
 
         # Search (Google CSE / Bing)
         ('SEARCH_PROVIDER', 'search.provider', 'string'),

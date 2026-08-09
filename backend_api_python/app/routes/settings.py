@@ -54,6 +54,7 @@ ADVANCED_KEYS = {
     'COINGLASS_API_KEY', 'CRYPTOQUANT_API_KEY', 'TIINGO_API_KEY',
     'TWELVE_DATA_API_KEY', 'TUSHARE_TOKEN', 'TUSHARE_API_URL',
     'TUSHARE_TIMEOUT', 'TUSHARE_MIN_INTERVAL', 'TUSHARE_ADJ', 'TUSHARE_ENABLED',
+    'CN_STOCK_LOCAL_CACHE_ENABLED',
     'ADANOS_API_KEY',
     # Agent gateway (operator-level)
     'AGENT_JOBS_MAX_WORKERS',
@@ -913,6 +914,13 @@ CONFIG_SCHEMA = {
                 'type': 'number',
                 'default': '0.15',
                 'description': 'Minimum delay between Tushare requests in one backend process.'
+            },
+            {
+                'key': 'CN_STOCK_LOCAL_CACHE_ENABLED',
+                'label': 'A-share PostgreSQL Cache',
+                'type': 'boolean',
+                'default': 'True',
+                'description': 'Read synchronized A-share daily/weekly bars from PostgreSQL before calling external providers, and cache successful Tushare/AkShare windows.'
             },
             {
                 'key': 'ADANOS_API_KEY',

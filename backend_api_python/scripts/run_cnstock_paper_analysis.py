@@ -69,7 +69,14 @@ def summarize_result(result: dict[str, Any], *, symbol: str) -> dict[str, Any]:
         "mode": "paper-analysis",
         "liveTrading": False,
         "symbol": normalize_tushare_symbol(symbol),
-        "providerPriority": ["tushare", "twelve_data", "tencent", "yfinance", "akshare"],
+        "providerPriority": [
+            "postgresql_cache",
+            "tushare",
+            "akshare",
+            "twelve_data",
+            "tencent",
+            "yfinance",
+        ],
         "resultStatus": result.get("resultStatus"),
         "simulatedState": "long" if open_position else "cash",
         "metrics": {

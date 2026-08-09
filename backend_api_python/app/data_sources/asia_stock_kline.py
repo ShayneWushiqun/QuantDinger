@@ -688,3 +688,99 @@ def fetch_akshare_weekly_klines(
             continue
     out.sort(key=lambda x: x["time"])
     return out
+
+
+def fetch_akshare_daily_klines(
+    *,
+    tencent_code: str,
+    limit: int,
+    before_time: Optional[int],
+    after_time: Optional[int] = None,
+    adjustment: str = "qfq",
+) -> List[Dict[str, Any]]:
+    """Fetch a complete A-share daily window from AkShare/Eastmoney."""
+    try:
+        assert_fd_available("AkShare daily K-line")
+    except ResourceExhaustedError as exc:
+        logger.warning(str(exc))
+        return []
+    try:
+        import akshare as ak  # type: ignore
+    except ImportError:
+        return []
+
+    symbol = ak_a_code_from_tencent(tencent_code)
+    end = datetime.fromtimestamp(int(before_time) - 1) if before_time else datetime.now()
+    if after_time is not None:
+        start = datetime.fromtimestamp(int(after_time))
+    else:
+        start = end - timedelta(days=max(90, max(int(limit or 300), 1) * 2))
+    mode = str(adjustment or "qfq").lower()
+    if mode not in {"", "qfq", "hfq"}:
+        mode = "qfq"
+
+    df: Any = None
+    for attempt in range(_MAX_ATTEMPTS):
+        try:
+            with _bypass_proxy():
+                df = ak.stock_zh_a_hist(
+                    symbol=symbol,
+                    period="daily",
+                    start_date=start.strftime("%Y%m%d"),
+                    end_date=end.strftime("%Y%m%d"),
+                    adjust=mode,
+                )
+            break
+        except Exception as exc:
+            try:
+                record_exception(exc, scope="AkShare daily K-line")
+            except ResourceExhaustedError as guarded:
+                logger.warning(str(guarded))
+                return []
+            if attempt + 1 < _MAX_ATTEMPTS and _is_transient(exc):
+                delay = min(_BACKOFF_CAP_SEC, _BACKOFF_BASE_SEC * (2 ** attempt))
+                time.sleep(delay)
+                continue
+            logger.warning("AkShare daily K-line failed sym=%s: %s", symbol, exc)
+            break
+
+    eastmoney_format = df is not None and not getattr(df, "empty", True) and "日期" in df.columns
+    if not eastmoney_format:
+        sina_symbol = str(tencent_code or "").strip().lower()
+        try:
+            with _bypass_proxy():
+                df = ak.stock_zh_a_daily(
+                    symbol=sina_symbol,
+                    start_date=start.strftime("%Y%m%d"),
+                    end_date=end.strftime("%Y%m%d"),
+                    adjust=mode,
+                )
+        except Exception as exc:
+            logger.warning("AkShare Sina daily K-line failed sym=%s: %s", sina_symbol, exc)
+            return []
+    if df is None or getattr(df, "empty", True):
+        return []
+    out: List[Dict[str, Any]] = []
+    for _, row in df.iterrows():
+        try:
+            date_value = row["日期"] if eastmoney_format else row.get("date")
+            timestamp = int(pd.Timestamp(date_value, tz="UTC").timestamp())
+            if eastmoney_format:
+                open_price, high, low, close, volume = (
+                    row["开盘"], row["最高"], row["最低"], row["收盘"], float(row["成交量"]) * 100.0,
+                )
+            else:
+                open_price, high, low, close, volume = (
+                    row.get("open"), row.get("high"), row.get("low"), row.get("close"), row.get("volume"),
+                )
+            out.append({
+                "time": timestamp,
+                "open": round(float(open_price), 4),
+                "high": round(float(high), 4),
+                "low": round(float(low), 4),
+                "close": round(float(close), 4),
+                "volume": round(float(volume), 2),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return sorted(out, key=lambda item: int(item["time"]))
