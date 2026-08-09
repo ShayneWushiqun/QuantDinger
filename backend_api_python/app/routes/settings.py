@@ -52,7 +52,9 @@ ADVANCED_KEYS = {
     'FINNHUB_API_KEY', 'FINNHUB_FREE_ONLY',
     'TRADING_ECONOMICS_CLIENT', 'TRADING_ECONOMICS_KEY',
     'COINGLASS_API_KEY', 'CRYPTOQUANT_API_KEY', 'TIINGO_API_KEY',
-    'TWELVE_DATA_API_KEY', 'ADANOS_API_KEY',
+    'TWELVE_DATA_API_KEY', 'TUSHARE_TOKEN', 'TUSHARE_API_URL',
+    'TUSHARE_TIMEOUT', 'TUSHARE_MIN_INTERVAL', 'TUSHARE_ADJ', 'TUSHARE_ENABLED',
+    'ADANOS_API_KEY',
     # Agent gateway (operator-level)
     'AGENT_JOBS_MAX_WORKERS',
     'ENABLE_PENDING_ORDER_WORKER', 'DISABLE_RESTORE_RUNNING_STRATEGIES',
@@ -862,6 +864,55 @@ CONFIG_SCHEMA = {
                 'link': 'https://twelvedata.com/apikey',
                 'link_text': 'settings.link.getApiKey',
                 'description': 'Twelve Data API key for CN/HK stock K-lines (free 800 credits/day)'
+            },
+            {
+                'key': 'TUSHARE_TOKEN',
+                'label': 'Tushare Pro Token',
+                'type': 'password',
+                'required': False,
+                'link': 'https://tushare.pro/user/token',
+                'link_text': 'settings.link.getToken',
+                'description': 'Primary A-share daily/weekly data source for research, backtests, and paper analysis. The token is stored only in the backend environment.'
+            },
+            {
+                'key': 'TUSHARE_ADJ',
+                'label': 'Tushare Price Adjustment',
+                'type': 'select',
+                'default': 'qfq',
+                'options': [
+                    {'label': 'Forward adjusted (qfq)', 'value': 'qfq'},
+                    {'label': 'Backward adjusted (hfq)', 'value': 'hfq'},
+                    {'label': 'Raw prices', 'value': 'none'},
+                ],
+                'description': 'Forward-adjusted prices are recommended for A-share strategy simulation.'
+            },
+            {
+                'key': 'TUSHARE_ENABLED',
+                'label': 'Enable Tushare',
+                'type': 'boolean',
+                'default': 'True',
+                'description': 'Use Tushare as the primary A-share daily/weekly provider when a token is configured.'
+            },
+            {
+                'key': 'TUSHARE_API_URL',
+                'label': 'Tushare API URL',
+                'type': 'text',
+                'default': 'https://api.tushare.pro',
+                'description': 'Tushare Pro API endpoint. Change only when using a compatible proxy.'
+            },
+            {
+                'key': 'TUSHARE_TIMEOUT',
+                'label': 'Tushare Timeout (sec)',
+                'type': 'number',
+                'default': '20',
+                'description': 'Timeout for Tushare Pro requests.'
+            },
+            {
+                'key': 'TUSHARE_MIN_INTERVAL',
+                'label': 'Tushare Minimum Interval (sec)',
+                'type': 'number',
+                'default': '0.15',
+                'description': 'Minimum delay between Tushare requests in one backend process.'
             },
             {
                 'key': 'ADANOS_API_KEY',

@@ -31,6 +31,13 @@ def _config_float(section: str, key: str, env_name: str, default: float) -> floa
     return float(value)
 
 
+def _config_bool(section: str, key: str, env_name: str, default: bool) -> bool:
+    value = _addon(section, key)
+    if value is None:
+        value = os.getenv(env_name, "true" if default else "false")
+    return str(value).strip().lower() not in ("0", "false", "no", "off", "")
+
+
 class MetaDataSourceConfig(type):
     @property
     def DEFAULT_TIMEOUT(cls):
@@ -372,4 +379,47 @@ class MetaAkshareConfig(type):
 
 class AkshareConfig(metaclass=MetaAkshareConfig):
     """AkShare data source configuration."""
+    pass
+
+
+class MetaTushareConfig(type):
+    @property
+    def TOKEN(cls):
+        return _config_str('tushare', 'token', 'TUSHARE_TOKEN')
+
+    @property
+    def BASE_URL(cls):
+        return _config_str(
+            'tushare',
+            'base_url',
+            'TUSHARE_API_URL',
+            'https://api.tushare.pro',
+        ).rstrip('/')
+
+    @property
+    def TIMEOUT(cls):
+        return _config_int('tushare', 'timeout', 'TUSHARE_TIMEOUT', 20)
+
+    @property
+    def MIN_INTERVAL(cls):
+        # 0.15s keeps one process below 400 requests/minute, leaving headroom
+        # under Tushare's commonly available 500 requests/minute tier.
+        return _config_float('tushare', 'min_interval', 'TUSHARE_MIN_INTERVAL', 0.15)
+
+    @property
+    def ADJ(cls):
+        value = _config_str('tushare', 'adj', 'TUSHARE_ADJ', 'qfq').lower()
+        return value if value in ('none', 'qfq', 'hfq') else 'qfq'
+
+    @property
+    def ENABLED(cls):
+        return _config_bool('tushare', 'enabled', 'TUSHARE_ENABLED', True)
+
+    @property
+    def CONFIGURED(cls):
+        return bool(cls.ENABLED and cls.TOKEN)
+
+
+class TushareConfig(metaclass=MetaTushareConfig):
+    """Tushare Pro configuration for A-share research and simulation."""
     pass

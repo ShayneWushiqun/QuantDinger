@@ -9,7 +9,8 @@ from app.config.data_sources import (
     TiingoConfig,
     YFinanceConfig,
     CCXTConfig,
-    AkshareConfig
+    AkshareConfig,
+    TushareConfig,
 )
 
 __all__ = [
@@ -27,4 +28,5 @@ __all__ = [
     'YFinanceConfig',
     'CCXTConfig',
     'AkshareConfig',
+    'TushareConfig',
 ]

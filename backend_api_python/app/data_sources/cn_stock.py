@@ -1,12 +1,12 @@
 """
 中国A股数据源 — 多层 fallback
 
-有 TWELVE_DATA_API_KEY:
-  所有周期 → Twelve Data（主） → 腾讯日/周线 → yfinance → AkShare
+有 TUSHARE_TOKEN:
+  日/周线 → Tushare Pro（主，前复权）→ Twelve Data → 腾讯 → yfinance → AkShare
 
-无 API Key:
+无 TUSHARE_TOKEN:
   分钟/小时 → yfinance → AkShare
-  日/周线 → 腾讯 fqkline → yfinance → AkShare
+  日/周线 → Twelve Data（如配置）→ 腾讯 fqkline → yfinance → AkShare
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Dict, List, Any, Optional
 
 from app.data_sources.base import BaseDataSource
+from app.data_sources.tushare_cn import fetch_tushare_klines
 from app.data_sources.tencent import normalize_cn_code, fetch_quote, parse_quote_to_ticker, fetch_kline, tencent_kline_rows_to_dicts
 from app.data_sources.asia_stock_kline import (
     normalize_chart_timeframe,
@@ -28,9 +29,9 @@ logger = get_logger(__name__)
 
 
 class CNStockDataSource(BaseDataSource):
-    """A股数据源（TwelveData + Tencent + yfinance + AkShare）"""
+    """A股数据源（Tushare + TwelveData + Tencent + yfinance + AkShare）。"""
 
-    name = "CNStock/multi-source"
+    name = "CNStock/Tushare-first"
 
     def get_ticker(self, symbol: str) -> Dict[str, Any]:
         code = normalize_cn_code(symbol)
@@ -58,11 +59,29 @@ class CNStockDataSource(BaseDataSource):
         before_time: Optional[int] = None,
         after_time: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        code = normalize_cn_code(symbol)
         tf = normalize_chart_timeframe(timeframe)
         lim = max(int(limit or 300), 1)
 
-        # Tier 1: Twelve Data (paid, most reliable)
+        # Tier 1: Tushare Pro for adjusted daily/weekly research and simulation.
+        rows = fetch_tushare_klines(
+            symbol,
+            tf,
+            lim,
+            before_time=before_time,
+            after_time=after_time,
+        )
+        if rows:
+            return self.filter_and_limit(
+                rows,
+                limit=lim,
+                before_time=before_time,
+                after_time=after_time,
+                truncate=(after_time is None),
+            )
+
+        code = normalize_cn_code(symbol)
+
+        # Tier 2: Twelve Data (paid, most reliable for intraday data)
         rows = fetch_twelvedata_klines(
             is_hk=False, tencent_code=code, timeframe=tf, limit=lim, before_time=before_time
         )
@@ -75,7 +94,7 @@ class CNStockDataSource(BaseDataSource):
                 truncate=(after_time is None),
             )
 
-        # Tier 2: Tencent for daily/weekly (fast, free)
+        # Tier 3: Tencent for daily/weekly (fast, free)
         if tf in ("1D", "1W"):
             tf_map = {"1D": "day", "1W": "week"}
             period = tf_map.get(tf, "day")
@@ -90,7 +109,7 @@ class CNStockDataSource(BaseDataSource):
                     truncate=(after_time is None),
                 )
 
-        # Tier 3: yfinance (works when Yahoo not rate-limited)
+        # Tier 4: yfinance (works when Yahoo not rate-limited)
         rows = fetch_yfinance_klines(
             is_hk=False, tencent_code=code, timeframe=tf, limit=lim, before_time=before_time
         )
@@ -103,7 +122,7 @@ class CNStockDataSource(BaseDataSource):
                 truncate=(after_time is None),
             )
 
-        # Tier 4: AkShare (fragile overseas, last resort)
+        # Tier 5: AkShare (fragile overseas, last resort)
         if tf in ("1m", "5m", "15m", "30m", "1H", "4H"):
             rows = fetch_akshare_minute_klines(
                 is_hk=False, tencent_code=code, timeframe=tf, limit=lim, before_time=before_time

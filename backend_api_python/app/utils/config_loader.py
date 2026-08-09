@@ -187,6 +187,12 @@ def load_addon_config() -> Dict[str, Any]:
         ('TIINGO_API_KEY', 'tiingo.api_key', 'string'),
         ('TIINGO_TIMEOUT', 'tiingo.timeout', 'int'),
         ('TWELVE_DATA_API_KEY', 'twelve_data.api_key', 'string'),
+        ('TUSHARE_TOKEN', 'tushare.token', 'string'),
+        ('TUSHARE_API_URL', 'tushare.base_url', 'string'),
+        ('TUSHARE_TIMEOUT', 'tushare.timeout', 'int'),
+        ('TUSHARE_MIN_INTERVAL', 'tushare.min_interval', 'float'),
+        ('TUSHARE_ADJ', 'tushare.adj', 'string'),
+        ('TUSHARE_ENABLED', 'tushare.enabled', 'bool'),
 
         # Search (Google CSE / Bing)
         ('SEARCH_PROVIDER', 'search.provider', 'string'),

@@ -107,6 +107,13 @@ MARKET_MODULES: Dict[str, MarketModule] = {
         features=["research", "backtest", "paper"],
         data_requirements=[
             DataRequirement(
+                key="tushare",
+                label="Tushare Pro",
+                setting_keys=["TUSHARE_TOKEN"],
+                recommended=True,
+                purpose="adjusted daily/weekly OHLCV for simulation",
+            ),
+            DataRequirement(
                 key="akshare",
                 label="AkShare fallback",
                 built_in=True,

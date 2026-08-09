@@ -180,6 +180,7 @@ def retry_with_backoff(
 _eastmoney_limiter = RateLimiter(min_interval=2.0, jitter_min=1.0, jitter_max=3.0)
 _tencent_limiter = RateLimiter(min_interval=1.0, jitter_min=0.5, jitter_max=1.5)
 _akshare_limiter = RateLimiter(min_interval=2.0, jitter_min=1.5, jitter_max=3.5)
+_tushare_limiter = RateLimiter(min_interval=0.15, jitter_min=0.0, jitter_max=0.0)
 
 
 def get_eastmoney_limiter() -> RateLimiter:
@@ -195,3 +196,8 @@ def get_tencent_limiter() -> RateLimiter:
 def get_akshare_limiter() -> RateLimiter:
     """Return the AkShare rate limiter."""
     return _akshare_limiter
+
+
+def get_tushare_limiter() -> RateLimiter:
+    """Return the conservative process-local Tushare rate limiter."""
+    return _tushare_limiter
