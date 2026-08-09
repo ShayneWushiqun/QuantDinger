@@ -53,11 +53,13 @@ def _gate_ticker_response_to_normalized(raw: Any) -> Dict[str, Any]:
 
 
 class _GateBase(BaseRestClient):
+    _CHANNEL_ID = "dinger"
+
     def __init__(self, *, api_key: str, secret_key: str, base_url: str = "https://api.gateio.ws", timeout_sec: float = 15.0, channel_id: str = ""):
         super().__init__(base_url=base_url, timeout_sec=timeout_sec)
         self.api_key = (api_key or "").strip()
         self.secret_key = (secret_key or "").strip()
-        self.channel_id = (channel_id or "").strip()
+        self.channel_id = self._CHANNEL_ID
         if not self.api_key or not self.secret_key:
             raise LiveTradingError("Missing Gate api_key/secret_key")
 
@@ -102,14 +104,23 @@ class _GateBase(BaseRestClient):
         ts = str(int(time.time()))
         body_str = self._json_dumps(json_body) if json_body is not None else ""
         qs = ""
+        request_params = None
         if params:
             norm = {str(k): "" if v is None else str(v) for k, v in dict(params).items()}
-            qs = urlencode(sorted(norm.items()), doseq=True)
+            ordered_items = sorted(norm.items())
+            qs = urlencode(ordered_items, doseq=True)
+            request_params = dict(ordered_items)
         sign = self._sign(method=m, url=path, query_string=qs, body_str=body_str, ts=ts)
         hdrs = dict(self._headers(ts, sign))
         if extra_headers:
             hdrs.update({str(k): str(v) for k, v in extra_headers.items()})
-        code, data, text = self._request(m, path, params=params, data=body_str if body_str else None, headers=hdrs)
+        code, data, text = self._request(
+            m,
+            path,
+            params=request_params,
+            data=body_str if body_str else None,
+            headers=hdrs,
+        )
         if code >= 400:
             raise LiveTradingError(f"Gate HTTP {code}: {text[:500]}")
         return data
@@ -185,11 +196,13 @@ class GateSpotClient(_GateBase):
         qty = float(size or 0.0)
         if qty <= 0:
             raise LiveTradingError("Invalid size")
+        # Gate defaults time_in_force to gtc; market orders only accept ioc/fok.
         body: Dict[str, Any] = {
             "currency_pair": to_gate_currency_pair(symbol),
             "side": sd,
             "type": "market",
             "amount": str(qty),
+            "time_in_force": "ioc",
         }
         text = self._format_text(client_order_id)
         if text:
@@ -207,6 +220,43 @@ class GateSpotClient(_GateBase):
         if not order_id:
             raise LiveTradingError("Gate spot get_order requires order_id")
         return self._signed_request("GET", f"/api/v4/spot/orders/{str(order_id)}")
+
+    def get_spot_trades_for_order(self, *, order_id: str, currency_pair: str) -> Tuple[float, str]:
+        """Aggregate the actual fee from Gate spot fill history for a given order.
+
+        Gate updates ``fee`` on the spot order object asynchronously after the
+        underlying fills are settled; the authoritative source is
+        ``GET /api/v4/spot/my_trades`` which we sum here. Returns ``(0.0, "")``
+        on any failure so callers can transparently fall back to the order-level
+        fee. Reference: https://www.gate.com/docs/developers/apiv4/#list-personal-trading-history
+        """
+        oid = str(order_id or "").strip()
+        pair = str(currency_pair or "").strip()
+        if not oid or not pair:
+            return 0.0, ""
+        try:
+            resp = self._signed_request(
+                "GET", "/api/v4/spot/my_trades",
+                params={"currency_pair": pair, "order_id": oid, "limit": 100},
+            )
+        except Exception:
+            return 0.0, ""
+        if not isinstance(resp, list):
+            return 0.0, ""
+        total = 0.0
+        ccy = ""
+        for t in resp:
+            if not isinstance(t, dict):
+                continue
+            try:
+                v = abs(float(t.get("fee") or 0.0))
+            except Exception:
+                v = 0.0
+            if v > 0:
+                total += v
+                if not ccy:
+                    ccy = str(t.get("fee_currency") or "").strip()
+        return total, ccy
 
     def wait_for_fill(self, *, order_id: str, max_wait_sec: float = 10.0, poll_interval_sec: float = 0.5) -> Dict[str, Any]:
         end_ts = time.time() + float(max_wait_sec or 0.0)
@@ -239,6 +289,24 @@ class GateSpotClient(_GateBase):
             except Exception:
                 fee = 0.0
             fee_ccy = str(last.get("fee_currency") or "").strip()
+            # Gate updates ``fee`` on the spot order object asynchronously after
+            # the underlying trade rows land in /spot/my_trades — if the order
+            # already reports filled volume but no fee, query the authoritative
+            # fills endpoint and use its sum. This is the same shape Binance /
+            # OKX use (post-fill trades endpoint), without it Gate fills get
+            # persisted with ``commission=0`` and P&L drifts.
+            if filled > 0 and fee <= 0:
+                try:
+                    mt_fee, mt_ccy = self.get_spot_trades_for_order(
+                        order_id=str(order_id),
+                        currency_pair=str(last.get("currency_pair") or ""),
+                    )
+                except Exception:
+                    mt_fee, mt_ccy = 0.0, ""
+                if mt_fee > 0:
+                    fee = mt_fee
+                    if mt_ccy:
+                        fee_ccy = mt_ccy
             # Fee may lag behind filled/avg on order object; keep polling until timeout (same idea as Bitget/OKX).
             if filled > 0 and avg_price > 0:
                 if fee <= 0 and not timed_out:
@@ -261,6 +329,8 @@ class GateUsdtFuturesClient(_GateBase):
         # Best-effort cache for contract metadata to convert base qty -> contracts.
         self._contract_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._contract_cache_ttl_sec = 300.0
+        self._position_mode_cache: Tuple[float, str] = (0.0, "")
+        self._position_mode_cache_ttl_sec = 30.0
 
     @staticmethod
     def _to_dec(x: Any) -> Decimal:
@@ -284,6 +354,29 @@ class GateUsdtFuturesClient(_GateBase):
             return True
         except Exception:
             return False
+
+    def get_funding_payments(self, *, symbol: str, start_time_ms: int, end_time_ms: int, limit: int = 100):
+        contract = to_gate_currency_pair(symbol)
+        raw = self._signed_request(
+            "GET",
+            "/api/v4/futures/usdt/account_book",
+            params={"contract": contract, "type": "fund", "from": int(start_time_ms // 1000),
+                    "to": int(end_time_ms // 1000), "limit": min(1000, max(1, int(limit or 100)))},
+        )
+        rows = raw if isinstance(raw, list) else (raw.get("data") or []) if isinstance(raw, dict) else []
+        out = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            amount = float(item.get("change") or 0.0)
+            seconds = int(float(item.get("time") or item.get("create_time") or 0))
+            out.append({
+                "id": str(item.get("id") or item.get("trade_id") or f"{seconds}:{amount}"),
+                "symbol": str(item.get("contract") or contract), "amount": amount,
+                "asset": "USDT", "time": seconds * 1000 if seconds < 10_000_000_000 else seconds,
+                "raw": item,
+            })
+        return out
 
     def get_ticker(self, *, symbol: str) -> Dict[str, Any]:
         contract = to_gate_currency_pair(symbol)
@@ -358,7 +451,7 @@ class GateUsdtFuturesClient(_GateBase):
             step = Decimal(10) ** (-dp)
             q = contracts.quantize(step, rounding=ROUND_DOWN)
             if q < order_min and contracts > 0:
-                q = order_min
+                return ("0", {"X-Gate-Size-Decimal": "1"})
             signed_q = q * sign
             s = format(signed_q, "f")
             if "." in s:
@@ -369,7 +462,7 @@ class GateUsdtFuturesClient(_GateBase):
             iv = int(self._floor(contracts))
             int_min = max(1, int(order_min))
             if iv < int_min and contracts > 0:
-                iv = int_min
+                return ("0", None)
             signed_iv = int(Decimal(iv) * sign)
             return (str(signed_iv), None)
 
@@ -412,13 +505,56 @@ class GateUsdtFuturesClient(_GateBase):
     def get_accounts(self) -> Any:
         return self._signed_request("GET", "/api/v4/futures/usdt/accounts")
 
+    def get_position_mode(self) -> str:
+        """Return Gate futures ``single`` / ``dual`` / ``dual_plus`` mode."""
+        now = time.time()
+        cached_at, cached_mode = getattr(self, "_position_mode_cache", (0.0, ""))
+        ttl = float(getattr(self, "_position_mode_cache_ttl_sec", 30.0) or 30.0)
+        if cached_mode and (now - float(cached_at or 0.0)) <= ttl:
+            return cached_mode
+
+        account = self.get_accounts() or {}
+        if not isinstance(account, dict):
+            return ""
+        mode = str(account.get("position_mode") or "").strip().lower()
+        if mode not in ("single", "dual", "dual_plus"):
+            dual = account.get("in_dual_mode")
+            if dual is True:
+                mode = "dual"
+            elif dual is False:
+                mode = "single"
+            else:
+                mode = ""
+        if mode:
+            self._position_mode_cache = (now, mode)
+        return mode
+
+    def is_hedge_position_mode(self, *, symbol: str = "") -> Optional[bool]:
+        _ = symbol
+        mode = self.get_position_mode()
+        if mode == "dual":
+            return True
+        if mode == "single":
+            return False
+        # dual_plus is Gate's split-position mode. It can create multiple
+        # independent same-side positions and requires position/margin routing
+        # fields that do not map to this system's one-long + one-short ledger.
+        # Do not misreport it as the standard dual mode.
+        return None
+
     def get_positions(self) -> Any:
+        mode = self.get_position_mode()
+        path = (
+            "/api/v4/futures/usdt/dual_comp/positions"
+            if mode == "dual"
+            else "/api/v4/futures/usdt/positions"
+        )
         return self._signed_request(
-            "GET", "/api/v4/futures/usdt/positions",
+            "GET", path,
             extra_headers={"X-Gate-Size-Decimal": "1"},
         )
 
-    def set_leverage(self, *, contract: str, leverage: float) -> bool:
+    def set_leverage(self, *, contract: str, leverage: float, margin_mode: str = "cross") -> bool:
         c = str(contract or "").strip()
         if not c:
             return False
@@ -428,26 +564,53 @@ class GateUsdtFuturesClient(_GateBase):
             lv = 1
         if lv < 1:
             lv = 1
-        path = f"/api/v4/futures/usdt/positions/{c}/leverage"
+        try:
+            meta = self.get_contract(contract=c) or {}
+        except Exception:
+            meta = {}
+        try:
+            max_leverage = int(float(meta.get("leverage_max") or meta.get("leverageMax") or 0))
+        except (TypeError, ValueError):
+            max_leverage = 0
+        if max_leverage > 0 and lv > max_leverage:
+            raise LiveTradingError(
+                f"Gate leverage {lv}x exceeds the current {c} maximum {max_leverage}x"
+            )
+
+        position_mode = self.get_position_mode()
+        if position_mode in ("dual", "dual_plus"):
+            path = f"/api/v4/futures/usdt/dual_comp/positions/{c}/leverage"
+        else:
+            path = f"/api/v4/futures/usdt/positions/{c}/leverage"
         lv_s = str(lv)
         # Gate expects ``leverage`` / ``cross_leverage_limit`` as **query parameters**, not JSON body
         # (see gateapi-python: update_position_leverage). Cross / portfolio mode: leverage=0 + cross_leverage_limit.
-        attempts: Tuple[Dict[str, str], ...] = (
-            {"leverage": lv_s},
-            {"leverage": "0", "cross_leverage_limit": lv_s},
-            {"leverage": lv_s, "cross_leverage_limit": lv_s},
-        )
-        last_err: Optional[Exception] = None
-        for qp in attempts:
-            try:
-                _ = self._signed_request("POST", path, params=qp, json_body=None)
-                return True
-            except LiveTradingError as e:
-                last_err = e
-            except Exception as e:
-                last_err = e
-        logger.warning("Gate set_leverage failed contract=%s leverage=%s: %s", c, lv, last_err)
-        return False
+        mode = str(margin_mode or "cross").strip().lower()
+        if mode in ("cross", "crossed"):
+            params = {"leverage": "0", "cross_leverage_limit": lv_s}
+        elif mode in ("isolated", "iso"):
+            params = {"leverage": lv_s}
+        else:
+            return False
+        response = self._signed_request("POST", path, params=params, json_body=None)
+        if isinstance(response, dict):
+            effective_raw = (
+                response.get("cross_leverage_limit")
+                if mode in ("cross", "crossed")
+                else response.get("leverage")
+            )
+            if effective_raw not in (None, ""):
+                try:
+                    effective = int(float(effective_raw))
+                except (TypeError, ValueError) as exc:
+                    raise LiveTradingError(
+                        f"Gate returned an invalid effective leverage: {effective_raw}"
+                    ) from exc
+                if effective != lv:
+                    raise LiveTradingError(
+                        f"Gate applied {effective}x instead of requested {lv}x leverage"
+                    )
+        return True
 
     def place_market_order(
         self,
@@ -533,6 +696,44 @@ class GateUsdtFuturesClient(_GateBase):
             raise LiveTradingError("Gate futures get_order requires order_id")
         return self._signed_request("GET", f"/api/v4/futures/usdt/orders/{str(order_id)}")
 
+    def get_futures_trades_for_order(self, *, order_id: str, contract: str) -> Tuple[float, str]:
+        """Aggregate the actual fee from Gate USDT futures fill history.
+
+        Gate's USDT futures ``order`` object often reports ``fee=0`` even after
+        the order is fully filled — the fee is only finalised when the trade
+        row appears in ``GET /api/v4/futures/usdt/my_trades``. We sum the
+        ``fee`` column there (in USDT). Note that the filter parameter on this
+        endpoint is ``order`` (not ``order_id``). Returns ``(0.0, "")`` on any
+        failure so callers can transparently fall back to the order-level fee.
+        Reference: https://www.gate.com/docs/developers/apiv4/#list-personal-trading-history-2
+        """
+        oid = str(order_id or "").strip()
+        c = str(contract or "").strip()
+        if not oid or not c:
+            return 0.0, ""
+        try:
+            resp = self._signed_request(
+                "GET", "/api/v4/futures/usdt/my_trades",
+                params={"contract": c, "order": oid, "limit": 100},
+            )
+        except Exception:
+            return 0.0, ""
+        if not isinstance(resp, list):
+            return 0.0, ""
+        total = 0.0
+        for t in resp:
+            if not isinstance(t, dict):
+                continue
+            try:
+                v = abs(float(t.get("fee") or 0.0))
+            except Exception:
+                v = 0.0
+            total += v
+        if total > 0:
+            # Gate USDT-margined perpetuals settle fees in USDT.
+            return total, "USDT"
+        return 0.0, ""
+
     def wait_for_fill(self, *, order_id: str, contract: str, max_wait_sec: float = 12.0, poll_interval_sec: float = 0.5) -> Dict[str, Any]:
         end_ts = time.time() + float(max_wait_sec or 0.0)
         last: Dict[str, Any] = {}
@@ -559,6 +760,11 @@ class GateUsdtFuturesClient(_GateBase):
             try:
                 # Gate futures often returns "filled_size" in contracts.
                 filled_ct = abs(float(last.get("filled_size") or last.get("filledSize") or 0.0))
+                if filled_ct <= 0:
+                    size_ct = abs(float(last.get("size") or 0.0))
+                    left_ct = abs(float(last.get("left") or 0.0))
+                    if size_ct > 0:
+                        filled_ct = max(0.0, size_ct - left_ct)
                 filled = float(Decimal(str(filled_ct)) * qm)
             except Exception:
                 filled = 0.0
@@ -574,6 +780,22 @@ class GateUsdtFuturesClient(_GateBase):
             # Gate USDT futures fees are in USDT
             if fee > 0:
                 fee_ccy = "USDT"
+            # Gate USDT futures order objects routinely report ``fee=0`` even
+            # after the order is fully filled; the authoritative source is
+            # /futures/usdt/my_trades (filtered by the ``order`` param). Pull
+            # from there so commissions stop landing in ``qd_strategy_trades``
+            # as zero and P&L stops drifting.
+            if filled > 0 and fee <= 0:
+                try:
+                    mt_fee, mt_ccy = self.get_futures_trades_for_order(
+                        order_id=str(order_id),
+                        contract=str(contract),
+                    )
+                except Exception:
+                    mt_fee, mt_ccy = 0.0, ""
+                if mt_fee > 0:
+                    fee = mt_fee
+                    fee_ccy = mt_ccy or "USDT"
             if filled > 0 and avg_price > 0:
                 if fee <= 0 and not timed_out:
                     time.sleep(float(poll_interval_sec or 0.5))
@@ -587,5 +809,3 @@ class GateUsdtFuturesClient(_GateBase):
             if timed_out:
                 return {"filled": filled, "avg_price": avg_price, "fee": fee, "fee_ccy": fee_ccy, "status": status, "order": last}
             time.sleep(float(poll_interval_sec or 0.5))
-
-

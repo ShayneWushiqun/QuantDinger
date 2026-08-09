@@ -1,3460 +1,1568 @@
-"""
-实时交易执行服务。
+"""Strategy API V2 live execution supervisor."""
 
-策略线程：拉 K 线/价格、算信号，将订单写入 pending_orders。
-实盘成交由 PendingOrderWorker + app.services.live_trading（各所直连 REST）完成，不在此模块使用 ccxt 下单。
-"""
-import time
-import threading
-import traceback
-import os
-try:
-    import resource  # Linux/Unix only
-except Exception:
-    resource = None
-from typing import Dict, List, Any, Optional, Tuple
-from datetime import datetime
+from __future__ import annotations
+
 import json
-from decimal import Decimal, ROUND_DOWN, ROUND_UP
-import pandas as pd
-import numpy as np
+import math
+import os
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from app.utils.logger import get_logger
-from app.utils.db import get_db_connection
-from app.utils.strategy_runtime_logs import append_strategy_log
-from app.data_sources import DataSourceFactory, UnsupportedMarketError
-from app.services.kline import KlineService
-from app.services.indicator_params import IndicatorParamsParser, IndicatorCaller
-from app.services.strategy_script_runtime import (
-    ScriptBar,
-    StrategyScriptContext,
-    compile_strategy_script_handlers,
+import pandas as pd
+
+from app.data_sources import DataSourceFactory
+from app.services.fundamental_data import get_fundamental_data_service
+from app.services.script_source import get_script_source_service
+from app.services.strategy_runtime.health import record_runtime_heartbeat
+from app.services.strategy_runtime.identity import ensure_strategy_run, finish_strategy_run
+from app.services.strategy_runtime.order_intents import OrderIntentService
+from app.services.strategy_runtime.state import RuntimeStateStore
+from app.services.strategy_v2 import (
+    OrderIntent,
+    StrategyV2BacktestService,
+    StrategyV2LiveSession,
+    compile_strategy_v2,
 )
+from app.services.strategy_v2.live_execution import LiveOrderRequest, StrategyV2OrderGateway
+from app.utils.db import get_db_connection
+from app.utils.logger import get_logger
+from app.utils.strategy_runtime_logs import append_strategy_log
+from app.utils.thread_capacity import format_thread_capacity
+
 
 logger = get_logger(__name__)
 
+MIN_LIVE_ORDER_NOTIONAL = 1.0
+
+
+def _runtime_position_key(symbol: object, position_side: object = "") -> str:
+    base = str(symbol or "")
+    side = str(position_side or "").strip().lower()
+    return f"{base}::{side}" if side in {"long", "short"} else base
+
+
+def live_history_days(frequency: str, warmup_bars: int) -> int:
+    """Return a frequency-aware live lookback with a small startup buffer."""
+    value = str(frequency or "1d").strip().lower()
+    match = re.fullmatch(r"(\d+)\s*(m|h|d|w)", value)
+    if not match:
+        return 30
+    count = max(1, int(match.group(1)))
+    unit_seconds = {"m": 60, "h": 3600, "d": 86400, "w": 604800}[match.group(2)]
+    bars = max(10, max(1, int(warmup_bars or 0)) * 3)
+    return max(1, int(math.ceil(count * unit_seconds * bars / 86400)))
+
 
 class TradingExecutor:
-    """实时交易执行器 (Signal Provider Mode)"""
-    
-    def __init__(self):
-        # 不再使用全局连接，改为每次使用时从连接池获取
-        self.running_strategies = {}  # {strategy_id: thread}
+    """Own worker threads and run the single supported strategy runtime."""
+
+    def __init__(self) -> None:
+        self.running_strategies: dict[int, threading.Thread] = {}
         self.lock = threading.Lock()
-        # Local-only lightweight in-memory price cache (symbol -> (price, expiry_ts)).
-        # This replaces the old Redis-based PriceCache for local deployments.
-        self._price_cache = {}
-        self._price_cache_lock = threading.Lock()
-        # Default to 10s to match the unified tick cadence.
-        self._price_cache_ttl_sec = int(os.getenv("PRICE_CACHE_TTL_SEC", "10"))
+        self.max_threads = max(1, int(os.getenv("STRATEGY_MAX_THREADS", "64")))
+        self.order_gateway = StrategyV2OrderGateway()
+        self._last_start_failure = ""
+        self._last_exit_reason: dict[int, str] = {}
 
-        # In-memory signal de-dup cache to prevent repeated orders on the same candle signal.
-        # Keyed by (strategy_id, symbol, signal_type, signal_timestamp).
-        self._signal_dedup = {}  # type: Dict[int, Dict[str, float]]
-        self._signal_dedup_lock = threading.Lock()
-        self.kline_service = KlineService()   # K线服务（带缓存）
-        # Throttle writes to qd_strategy_logs (heartbeat), per strategy_id -> monotonic time
-        self._strategy_ui_log_last_tick_ts = {}  # type: Dict[int, float]
-        
-        # 单实例线程上限，避免无限制创建线程导致 can't start new thread/OOM
-        self.max_threads = int(os.getenv('STRATEGY_MAX_THREADS', '64'))
-        # 最近一次 start_strategy(False) 的原因（供 API 返回给用户）
-        self._last_start_failure: str = ""
-
-        # Per-strategy exchange fee-rate cache: {strategy_id: {"maker": float, "taker": float}}
-        self._exchange_fee_cache: Dict[int, Optional[Dict[str, float]]] = {}
-        self._exchange_fee_cache_lock = threading.Lock()
-        
-        # 确保数据库字段存在
-        self._ensure_db_columns()
-
-    def _ensure_db_columns(self):
-        """确保必要的数据库字段存在（PostgreSQL）"""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                col_names = set()
-
-                # PostgreSQL: 使用 information_schema 查询列
-                try:
-                    cursor.execute("""
-                        SELECT column_name FROM information_schema.columns 
-                        WHERE table_name = 'qd_strategy_positions'
-                    """)
-                    cols = cursor.fetchall() or []
-                    col_names = {c.get('column_name') or c.get('COLUMN_NAME') for c in cols if isinstance(c, dict)}
-                except Exception:
-                    col_names = set()
-
-                if 'highest_price' not in col_names:
-                    logger.info("Adding highest_price column to qd_strategy_positions...")
-                    cursor.execute("ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS highest_price DOUBLE PRECISION DEFAULT 0")
-                    db.commit()
-                    logger.info("highest_price column added")
-
-                if 'lowest_price' not in col_names:
-                    logger.info("Adding lowest_price column to qd_strategy_positions...")
-                    cursor.execute("ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS lowest_price DOUBLE PRECISION DEFAULT 0")
-                    db.commit()
-                    logger.info("lowest_price column added")
-
-                cursor.close()
-        except Exception as e:
-            logger.error(f"Failed to check/ensure DB columns: {str(e)}")
-
-    def _normalize_trade_symbol(self, exchange: Any, symbol: str, market_type: str, exchange_id: str) -> str:
-        """
-        将数据库/配置里的 symbol 规范化为交易所合约可用的 CCXT symbol。
-
-        典型场景：OKX 永续统一符号通常是 `BNB/USDT:USDT`，但前端/数据库可能传 `BNB/USDT`。
-        """
-        try:
-            # 新系统：仅支持 swap(合约永续) / spot(现货)
-            if market_type != 'swap':
-                return symbol
-            if not symbol or ':' in symbol:
-                return symbol
-            if not getattr(exchange, 'markets', None):
-                return symbol
-
-            # 如果 symbol 本身就是合约市场，直接返回
-            try:
-                m = exchange.market(symbol)
-                if m and (m.get('swap') or m.get('future') or m.get('contract')):
-                    return symbol
-            except Exception:
-                pass
-
-            # OKX/部分交易所：永续常见为 BASE/QUOTE:QUOTE 或 BASE/QUOTE:USDT
-            if '/' not in symbol:
-                return symbol
-            base, quote = symbol.split('/', 1)
-            candidates = []
-            if quote:
-                candidates.append(f"{base}/{quote}:{quote}")
-                if quote.upper() != 'USDT':
-                    candidates.append(f"{base}/{quote}:USDT")
-
-            for cand in candidates:
-                if cand in exchange.markets:
-                    cm = exchange.markets[cand]
-                    if cm and (cm.get('swap') or cm.get('future') or cm.get('contract')):
-                        logger.info(f"symbol normalized: {symbol} -> {cand} (exchange={exchange_id}, market_type={market_type})")
-                        return cand
-
-            return symbol
-        except Exception:
-            return symbol
-
-    def _log_resource_status(self, prefix: str = ""):
-        """调试：记录线程/内存使用，便于定位 can't start new thread 根因"""
-        try:
-            import psutil  # 如果有安装则使用更精确的指标
-            p = psutil.Process()
-            mem = p.memory_info().rss / 1024 / 1024
-            th = p.num_threads()
-            logger.warning(f"{prefix}resource status: memory={mem:.1f}MB, threads={th}, "
-                           f"running_strategies={len(self.running_strategies)}")
-        except Exception:
-            try:
-                th = threading.active_count()
-                # 从 /proc/self/status 读取 VmRSS（适用于 Linux 容器）
-                vmrss = None
-                try:
-                    with open('/proc/self/status') as f:
-                        for line in f:
-                            if line.startswith('VmRSS:'):
-                                vmrss = line.split()[1:3]  # e.g. ['123456', 'kB']
-                                break
-                except Exception:
-                    pass
-                vmrss_str = f"{vmrss[0]}{vmrss[1]}" if vmrss else "N/A"
-                logger.warning(f"{prefix}resource status: VmRSS={vmrss_str}, active_threads={th}, "
-                               f"running_strategies={len(self.running_strategies)}")
-            except Exception:
-                pass
-
-    def _console_print(self, msg: str) -> None:
-        """
-        Local-only observability: print to stdout so user can see strategy status in console.
-        """
-        try:
-            print(str(msg or ""), flush=True)
-        except Exception:
-            pass
-
-    def _position_state(self, positions: List[Dict[str, Any]]) -> str:
-        """
-        Return current position state for a strategy+symbol in local single-position mode.
-
-        Returns: 'flat' | 'long' | 'short'
-        """
-        try:
-            if not positions:
-                return "flat"
-            # Local mode assumes single-direction position per symbol.
-            side = (positions[0].get("side") or "").strip().lower()
-            if side in ("long", "short"):
-                return side
-        except Exception:
-            pass
-        return "flat"
-
-    def _is_signal_allowed(self, state: str, signal_type: str) -> bool:
-        """
-        Enforce strict state machine:
-        - flat: only open_long/open_short
-        - long: only add_long/close_long
-        - short: only add_short/close_short
-        """
-        st = (state or "flat").strip().lower()
-        sig = (signal_type or "").strip().lower()
-        if st == "flat":
-            return sig in ("open_long", "open_short")
-        if st == "long":
-            return sig in ("add_long", "reduce_long", "close_long")
-        if st == "short":
-            return sig in ("add_short", "reduce_short", "close_short")
-        return False
-
-    def _signal_priority(self, signal_type: str) -> int:
-        """
-        Lower value = higher priority. We always close before (re)opening/adding.
-        """
-        sig = (signal_type or "").strip().lower()
-        if sig.startswith("close_"):
-            return 0
-        if sig.startswith("reduce_"):
-            return 1
-        if sig.startswith("open_"):
-            return 2
-        if sig.startswith("add_"):
-            return 3
-        return 99
-
-    def _dedup_key(self, strategy_id: int, symbol: str, signal_type: str, signal_ts: int) -> str:
-        sym = (symbol or "").strip().upper()
-        if ":" in sym:
-            sym = sym.split(":", 1)[0]
-        return f"{int(strategy_id)}|{sym}|{(signal_type or '').strip().lower()}|{int(signal_ts or 0)}"
-
-    def _should_skip_signal_once_per_candle(
-        self,
-        strategy_id: int,
-        symbol: str,
-        signal_type: str,
-        signal_ts: int,
-        timeframe_seconds: int,
-        now_ts: Optional[int] = None,
-    ) -> bool:
-        """
-        Prevent repeated orders for the same candle signal across ticks.
-
-        This is especially important for 'confirmed' signals that point to the previous closed candle:
-        the signal timestamp stays constant for the entire next candle, so without de-dup the system
-        would re-enqueue the same order every tick.
-        """
-        try:
-            now = int(now_ts or time.time())
-            tf = int(timeframe_seconds or 0)
-            if tf <= 0:
-                tf = 60
-            # Keep keys long enough to cover at least the next candle.
-            ttl_sec = max(tf * 2, 120)
-            expiry = float(now + ttl_sec)
-            key = self._dedup_key(strategy_id, symbol, signal_type, int(signal_ts or 0))
-
-            with self._signal_dedup_lock:
-                bucket = self._signal_dedup.get(int(strategy_id))
-                if bucket is None:
-                    bucket = {}
-                    self._signal_dedup[int(strategy_id)] = bucket
-
-                # Opportunistic cleanup
-                stale = [k for k, exp in bucket.items() if float(exp) <= now]
-                for k in stale[:512]:
-                    try:
-                        del bucket[k]
-                    except Exception:
-                        pass
-
-                exp = bucket.get(key)
-                if exp is not None and float(exp) > now:
-                    return True
-
-                # Reserve the key (best-effort). Caller may still fail to enqueue; that's acceptable
-                # because repeated failures should not flood the queue.
-                bucket[key] = expiry
-                return False
-        except Exception:
-            return False
-
-    def _to_ratio(self, v: Any, default: float = 0.0) -> float:
-        """
-        Convert a percent-like value into ratio in [0, 1].
-        Accepts both 0~1 and 0~100 inputs.
-        """
-        try:
-            x = float(v if v is not None else default)
-        except Exception:
-            x = float(default or 0.0)
-        if x > 1.0:
-            x = x / 100.0
-        if x < 0:
-            x = 0.0
-        if x > 1.0:
-            x = 1.0
-        return float(x)
-
-    def _build_cfg_from_trading_config(self, trading_config: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Build a backtest-modal compatible config dict for indicator scripts.
-
-        Frontend (trading assistant) stores most params as flat keys under `trading_config`.
-        Backtest service expects nested structure: cfg.risk/cfg.scale/cfg.position (camelCase).
-
-        We provide BOTH:
-        - `trading_config`: the original flat dict (so existing scripts keep working)
-        - `cfg`: a normalized nested dict (so scripts can reuse backtest-style helpers)
-        """
-        tc = trading_config or {}
-
-        # Risk / trailing
-        stop_loss_pct = self._to_ratio(tc.get("stop_loss_pct"))
-        take_profit_pct = self._to_ratio(tc.get("take_profit_pct"))
-        trailing_enabled = bool(tc.get("trailing_enabled"))
-        trailing_stop_pct = self._to_ratio(tc.get("trailing_stop_pct"))
-        trailing_activation_pct = self._to_ratio(tc.get("trailing_activation_pct"))
-
-        # Position sizing
-        entry_pct = self._to_ratio(tc.get("entry_pct"))
-
-        # Scale-in
-        trend_add_enabled = bool(tc.get("trend_add_enabled"))
-        trend_add_step_pct = self._to_ratio(tc.get("trend_add_step_pct"))
-        trend_add_size_pct = self._to_ratio(tc.get("trend_add_size_pct"))
-        trend_add_max_times = int(tc.get("trend_add_max_times") or 0)
-
-        dca_add_enabled = bool(tc.get("dca_add_enabled"))
-        dca_add_step_pct = self._to_ratio(tc.get("dca_add_step_pct"))
-        dca_add_size_pct = self._to_ratio(tc.get("dca_add_size_pct"))
-        dca_add_max_times = int(tc.get("dca_add_max_times") or 0)
-
-        # Scale-out / reduce
-        trend_reduce_enabled = bool(tc.get("trend_reduce_enabled"))
-        trend_reduce_step_pct = self._to_ratio(tc.get("trend_reduce_step_pct"))
-        trend_reduce_size_pct = self._to_ratio(tc.get("trend_reduce_size_pct"))
-        trend_reduce_max_times = int(tc.get("trend_reduce_max_times") or 0)
-
-        adverse_reduce_enabled = bool(tc.get("adverse_reduce_enabled"))
-        adverse_reduce_step_pct = self._to_ratio(tc.get("adverse_reduce_step_pct"))
-        adverse_reduce_size_pct = self._to_ratio(tc.get("adverse_reduce_size_pct"))
-        adverse_reduce_max_times = int(tc.get("adverse_reduce_max_times") or 0)
-
-        return {
-            "risk": {
-                "stopLossPct": stop_loss_pct,
-                "takeProfitPct": take_profit_pct,
-                "trailing": {
-                    "enabled": trailing_enabled,
-                    "pct": trailing_stop_pct,
-                    "activationPct": trailing_activation_pct,
-                },
-            },
-            "position": {
-                "entryPct": entry_pct,
-            },
-            "scale": {
-                "trendAdd": {
-                    "enabled": trend_add_enabled,
-                    "stepPct": trend_add_step_pct,
-                    "sizePct": trend_add_size_pct,
-                    "maxTimes": trend_add_max_times,
-                },
-                "dcaAdd": {
-                    "enabled": dca_add_enabled,
-                    "stepPct": dca_add_step_pct,
-                    "sizePct": dca_add_size_pct,
-                    "maxTimes": dca_add_max_times,
-                },
-                "trendReduce": {
-                    "enabled": trend_reduce_enabled,
-                    "stepPct": trend_reduce_step_pct,
-                    "sizePct": trend_reduce_size_pct,
-                    "maxTimes": trend_reduce_max_times,
-                },
-                "adverseReduce": {
-                    "enabled": adverse_reduce_enabled,
-                    "stepPct": adverse_reduce_step_pct,
-                    "sizePct": adverse_reduce_size_pct,
-                    "maxTimes": adverse_reduce_max_times,
-                },
-            },
-        }
-    
     def start_strategy(self, strategy_id: int) -> bool:
-        """
-        启动策略
-        
-        Args:
-            strategy_id: 策略ID
-            
-        Returns:
-            是否成功
-        """
-        try:
-            with self.lock:
-                self._last_start_failure = ""
-                # 清理已退出的线程，防止计数膨胀
-                stale_ids = [sid for sid, th in self.running_strategies.items() if not th.is_alive()]
-                for sid in stale_ids:
-                    del self.running_strategies[sid]
-
-                if len(self.running_strategies) >= self.max_threads:
-                    n = len(self.running_strategies)
-                    self._last_start_failure = (
-                        f"已达到单进程策略线程上限 {self.max_threads}（当前已登记 {n} 个）；"
-                        f"请停止部分运行中策略，或提高环境变量 STRATEGY_MAX_THREADS 后重启 API。"
-                    )
-                    logger.error(
-                        f"Thread limit reached ({self.max_threads}); refuse to start strategy {strategy_id}. "
-                        f"Reduce running strategies or increase STRATEGY_MAX_THREADS."
-                    )
-                    self._log_resource_status(prefix="start_denied: ")
-                    return False
-
-                if strategy_id in self.running_strategies:
-                    self._last_start_failure = "该策略的执行线程已在运行中"
-                    logger.warning(f"Strategy {strategy_id} is already running")
-                    return False
-                
-                # 创建并启动线程
-                thread = threading.Thread(
-                    target=self._run_strategy_loop,
-                    args=(strategy_id,),
-                    daemon=True
-                )
-                try:
-                    thread.start()
-                except Exception as e:
-                    self._last_start_failure = f"启动线程失败: {e}"
-                    # 捕获 can't start new thread 等异常，记录资源状态
-                    self._log_resource_status(prefix="启动异常")
-                    raise e
-                self.running_strategies[strategy_id] = thread
-                
-                logger.info(f"Strategy {strategy_id} started")
-                self._console_print(f"[strategy:{strategy_id}] started")
-                append_strategy_log(strategy_id, "info", "Strategy execution thread started")
-                return True
-                
-        except Exception as e:
-            self._last_start_failure = self._last_start_failure or f"异常: {e}"
-            logger.error(f"Failed to start strategy {strategy_id}: {str(e)}")
-            logger.error(traceback.format_exc())
-            return False
-    
-    def stop_strategy(self, strategy_id: int) -> bool:
-        """
-        停止策略
-        
-        Args:
-            strategy_id: 策略ID
-            
-        Returns:
-            是否成功
-        """
-        try:
-            with self.lock:
-                if strategy_id not in self.running_strategies:
-                    logger.warning(f"Strategy {strategy_id} is not running")
-                    return False
-                
-                # 标记策略为停止状态
-                with get_db_connection() as db:
-                    cursor = db.cursor()
-                    cursor.execute(
-                        "UPDATE qd_strategies_trading SET status = 'stopped' WHERE id = %s",
-                        (strategy_id,)
-                    )
-                    db.commit()
-                    cursor.close()
-                
-                # 从运行列表中移除（线程会在下次循环检查状态时退出）
-                del self.running_strategies[strategy_id]
-                self._exchange_fee_cache.pop(strategy_id, None)
-                
-                logger.info(f"Strategy {strategy_id} stopped")
-                self._console_print(f"[strategy:{strategy_id}] stopped (requested)")
-                append_strategy_log(strategy_id, "info", "Strategy stop requested (run flag cleared)")
-                return True
-                
-        except Exception as e:
-            logger.error(f"Failed to stop strategy {strategy_id}: {str(e)}")
-            logger.error(traceback.format_exc())
-            return False
-
-    def _df_to_script_exec_df(self, df: pd.DataFrame) -> pd.DataFrame:
-        out = df.reset_index()
-        c0 = out.columns[0]
-        if c0 != 'time':
-            out.rename(columns={c0: 'time'}, inplace=True)
-        return out
-
-    def _script_default_position_ratio(self, trading_config: Dict[str, Any]) -> float:
-        try:
-            ep = (trading_config or {}).get('entry_pct')
-            if ep is not None:
-                return float(self._to_ratio(ep, default=0.06))
-        except Exception:
-            pass
-        return 0.06
-
-    def _hydrate_script_ctx_from_positions(
-        self,
-        ctx: StrategyScriptContext,
-        strategy_id: int,
-        symbol: str,
-        initial_capital: Optional[float] = None,
-        current_price: Optional[float] = None,
-    ) -> None:
-        ctx.position.clear_position()
-        pl = self._get_current_positions(strategy_id, symbol)
-        if pl:
-            p = pl[0]
-            side = (p.get('side') or 'long').strip().lower()
-            if side in ('long', 'short'):
-                size = float(p.get('size') or 0)
-                ep = float(p.get('entry_price') or 0)
-                if size > 0:
-                    ctx.position.open_position(side, ep, size)
-        # 把 ctx.balance 刷新为最新权益(初始资金 + 已实现盈亏 + 未实现盈亏),
-        # 这样趋势等使用 ctx.balance * POS_PCT 计算仓位的脚本能反映真实资金
-        try:
-            if initial_capital is not None and float(initial_capital) > 0:
-                eq = self._calculate_current_equity(
-                    strategy_id,
-                    float(initial_capital),
-                    current_positions=pl,
-                    current_price=current_price,
-                    symbol=symbol,
-                )
-                ctx.balance = float(eq)
-                ctx.equity = float(eq)
-        except Exception:
-            pass
-
-    def _init_script_strategy_context(
-        self,
-        strategy_id: int,
-        df: pd.DataFrame,
-        trading_config: Dict[str, Any],
-        initial_capital: float,
-    ) -> Tuple[StrategyScriptContext, Optional[pd.Timestamp]]:
-        df_exec = self._df_to_script_exec_df(df)
-        ctx = StrategyScriptContext(df_exec, float(initial_capital or 0))
-        raw = (trading_config or {}).get('script_runtime_state') or {}
-        params = raw.get('params') if isinstance(raw, dict) else {}
-        persisted = dict(params) if isinstance(params, dict) else {}
-        bp = (trading_config or {}).get('bot_params')
-        bot_params = dict(bp) if isinstance(bp, dict) else {}
-        # 交易机器人参数在 trading_config.bot_params；持久化 state 里只有 layer 等运行时字段。
-        # 若只恢复 persisted，on_init 里 ctx.param('takeProfitPct', 0) 会把止盈写成 0，导致永不止盈。
-        ctx._params = {**persisted, **bot_params}
-        last_ts = None
-        ts_s = raw.get('last_closed_bar_ts') if isinstance(raw, dict) else None
-        if ts_s:
+        strategy_id = int(strategy_id)
+        with self.lock:
+            self._discard_dead_threads()
+            self._last_start_failure = ""
+            if strategy_id in self.running_strategies:
+                self._last_start_failure = "Strategy is already running."
+                return False
+            if len(self.running_strategies) >= self.max_threads:
+                self._last_start_failure = f"Thread limit reached ({self.max_threads})."
+                return False
             try:
-                last_ts = pd.Timestamp(ts_s)
-                if last_ts.tzinfo is None:
-                    last_ts = last_ts.tz_localize('UTC')
-                else:
-                    last_ts = last_ts.tz_convert('UTC')
-            except Exception:
-                last_ts = None
-        return ctx, last_ts
-
-    def _persist_script_runtime_state(self, strategy_id: int, closed_ts: Any, params: Dict[str, Any]) -> None:
-        try:
-            safe_params = json.loads(json.dumps(params or {}, default=str))
-        except Exception:
-            safe_params = {}
-        ts_str = ''
-        try:
-            if closed_ts is not None:
-                ts_str = pd.Timestamp(closed_ts).isoformat()
-        except Exception:
-            ts_str = ''
-        state = {'last_closed_bar_ts': ts_str, 'params': safe_params}
-        try:
-            with get_db_connection() as db:
-                cur = db.cursor()
-                cur.execute("SELECT trading_config FROM qd_strategies_trading WHERE id = %s", (strategy_id,))
-                row = cur.fetchone()
-                if not row:
-                    cur.close()
-                    return
-                tc = row.get('trading_config')
-                if isinstance(tc, str) and tc.strip():
-                    try:
-                        tc = json.loads(tc)
-                    except Exception:
-                        tc = {}
-                elif not isinstance(tc, dict):
-                    tc = {}
-                tc['script_runtime_state'] = state
-                cur.execute(
-                    "UPDATE qd_strategies_trading SET trading_config = %s WHERE id = %s",
-                    (json.dumps(tc, ensure_ascii=False), strategy_id),
-                )
-                db.commit()
-                cur.close()
-        except Exception as e:
-            logger.warning(f"Persist script runtime state failed: {e}")
-
-    def _script_orders_to_execution_signals(
-        self,
-        ctx: StrategyScriptContext,
-        trade_direction: str,
-        bar_close: float,
-        closed_ts: pd.Timestamp,
-        trading_config: Dict[str, Any],
-    ) -> List[Dict[str, Any]]:
-        td = str(trade_direction or 'both').lower()
-        if td not in ('long', 'short', 'both'):
-            td = 'both'
-        default_ratio = self._script_default_position_ratio(trading_config)
-        try:
-            ts_i = int(closed_ts.timestamp())
-        except Exception:
-            ts_i = int(time.time())
-
-        bot_type = (trading_config or {}).get('bot_type', '')
-        is_grid_bot = bot_type in ('grid', 'dca')
-
-        out: List[Dict[str, Any]] = []
-        trig = float(bar_close or 0)
-        # 把 bot 脚本传来的 USDT 名义金额换算成本 tick 的近似 qty,用于维护
-        # 本地 ctx.position 在同一 bar/tick 内多个 order 之间的一致性(只影响
-        # 脚本对 ctx.position 的符号/数量判断,真实下单数量仍由
-        # _execute_signal 按 leverage/market_type 计算)
-        try:
-            is_bot_script = bool(
-                (trading_config or {}).get('bot_type')
-                or (trading_config or {}).get('strategy_mode') == 'bot'
+                self._preflight_live_strategy(strategy_id)
+            except Exception as exc:
+                self._last_start_failure = str(exc or "strategyV2.livePreflightFailed")
+                logger.warning("Strategy %s live preflight rejected: %s", strategy_id, exc)
+                return False
+            thread = threading.Thread(
+                target=self._run_strategy_loop,
+                args=(strategy_id,),
+                name=f"strategy-{strategy_id}",
+                daemon=True,
             )
-        except Exception:
-            is_bot_script = False
-        try:
-            leverage = float((trading_config or {}).get('leverage') or 1) or 1.0
-        except Exception:
-            leverage = 1.0
-        market_type = str((trading_config or {}).get('market_type') or 'swap').lower()
-
-        def _to_local_qty(usdt_or_ratio: float, ref_price: float) -> float:
-            if ref_price is None or ref_price <= 0 or usdt_or_ratio is None or usdt_or_ratio <= 0:
-                return 0.0
-            if is_bot_script and float(usdt_or_ratio) > 1.0:
-                lev = leverage if market_type != 'spot' else 1.0
-                return float(usdt_or_ratio) * lev / float(ref_price)
-            return float(usdt_or_ratio)
-
-        for order in list(ctx._orders or []):
-            action = str(order.get('action') or '').lower()
+            self.running_strategies[strategy_id] = thread
             try:
-                order_price = float(order.get('price') or bar_close or 0)
-            except Exception:
-                order_price = trig
-            raw_amt = order.get('amount')
-            pos_ratio = default_ratio
-            if raw_amt is not None:
-                try:
-                    v = float(raw_amt)
-                    if v > 0:
-                        pos_ratio = v
-                except Exception:
-                    pass
-            ref_px = order_price if order_price > 0 else trig
-            local_qty = _to_local_qty(pos_ratio, ref_px)
-            if action == 'close':
-                if ctx.position > 0:
-                    out.append({'type': 'close_long', 'trigger_price': ref_px, 'position_size': 0, 'timestamp': ts_i})
-                    ctx.position.clear_position()
-                elif ctx.position < 0:
-                    out.append({'type': 'close_short', 'trigger_price': ref_px, 'position_size': 0, 'timestamp': ts_i})
-                    ctx.position.clear_position()
-                continue
-            if action == 'buy':
-                if is_grid_bot:
-                    if ctx.position < 0:
-                        out.append({'type': 'close_short', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                        ctx.position.reduce_position(local_qty)
-                    elif ctx.position == 0:
-                        out.append({'type': 'open_long', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                        ctx.position.open_position('long', ref_px, local_qty)
-                    else:
-                        out.append({'type': 'add_long', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                        ctx.position.add_position(ref_px, local_qty)
-                else:
-                    if ctx.position < 0:
-                        out.append({'type': 'close_short', 'trigger_price': ref_px, 'position_size': 0, 'timestamp': ts_i})
-                        ctx.position.clear_position()
-                    if td in ('long', 'both'):
-                        if ctx.position == 0:
-                            out.append({'type': 'open_long', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                            ctx.position.open_position('long', ref_px, local_qty)
-                        else:
-                            out.append({'type': 'add_long', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                            ctx.position.add_position(ref_px, local_qty)
-                continue
-            if action == 'sell':
-                if is_grid_bot:
-                    if ctx.position > 0:
-                        out.append({'type': 'close_long', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                        ctx.position.reduce_position(local_qty)
-                    elif ctx.position == 0:
-                        out.append({'type': 'open_short', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                        ctx.position.open_position('short', ref_px, local_qty)
-                    else:
-                        out.append({'type': 'add_short', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                        ctx.position.add_position(ref_px, local_qty)
-                else:
-                    if ctx.position > 0:
-                        out.append({'type': 'close_long', 'trigger_price': ref_px, 'position_size': 0, 'timestamp': ts_i})
-                        ctx.position.clear_position()
-                    if td in ('short', 'both'):
-                        if ctx.position == 0:
-                            out.append({'type': 'open_short', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                            ctx.position.open_position('short', ref_px, local_qty)
-                        else:
-                            out.append({'type': 'add_short', 'trigger_price': ref_px, 'position_size': pos_ratio, 'timestamp': ts_i})
-                            ctx.position.add_position(ref_px, local_qty)
-        return out
+                thread.start()
+            except Exception as exc:
+                self.running_strategies.pop(strategy_id, None)
+                self._last_start_failure = (
+                    f"Failed to start strategy thread: {exc}; {format_thread_capacity()}"
+                )
+                logger.exception("Failed to start strategy %s", strategy_id)
+                return False
+        append_strategy_log(strategy_id, "info", "Strategy execution thread started")
+        return True
 
-    def _script_evaluate_new_closed_bar(
-        self,
-        df: pd.DataFrame,
-        ctx: StrategyScriptContext,
-        on_bar,
-        trade_direction: str,
-        last_closed_ts: Optional[pd.Timestamp],
-        strategy_id: int,
-        symbol: str,
-        trading_config: Dict[str, Any],
-    ) -> Tuple[List[Dict[str, Any]], Optional[pd.Timestamp]]:
-        if df is None or len(df) < 2:
-            return [], last_closed_ts
-        closed_ts = df.index[-2]
-        try:
-            if last_closed_ts is not None and closed_ts <= last_closed_ts:
-                return [], last_closed_ts
-        except Exception:
-            pass
-        df_exec = self._df_to_script_exec_df(df)
-        ctx._bars_df = df_exec
-        pos = len(df) - 2
-        ctx.current_index = int(pos)
-        row = df_exec.iloc[pos]
-        _init_cap = (trading_config or {}).get('initial_capital')
-        _bar_close_for_hydrate = None
-        try:
-            _bar_close_for_hydrate = float(row.get('close') or 0)
-        except Exception:
-            _bar_close_for_hydrate = None
-        self._hydrate_script_ctx_from_positions(
-            ctx, strategy_id, symbol,
-            initial_capital=_init_cap,
-            current_price=_bar_close_for_hydrate,
-        )
-        ctx._orders = []
-        bar = ScriptBar(
-            open=float(row.get('open') or 0),
-            high=float(row.get('high') or 0),
-            low=float(row.get('low') or 0),
-            close=float(row.get('close') or 0),
-            volume=float(row.get('volume') or 0),
-            timestamp=row.get('time'),
-        )
-        try:
-            on_bar(ctx, bar)
-        except Exception as e:
-            logger.error(f"Strategy {strategy_id} script on_bar error: {e}")
-            logger.error(traceback.format_exc())
-            return [], last_closed_ts
-        bar_close = float(row.get('close') or 0)
-        pending = self._script_orders_to_execution_signals(ctx, trade_direction, bar_close, closed_ts, trading_config)
-        self._persist_script_runtime_state(strategy_id, closed_ts, ctx._params)
-        logger.info(f"Strategy {strategy_id} script closed bar {closed_ts} -> {len(pending)} signal(s)")
-        return pending, closed_ts
-    
-    def _run_strategy_loop(self, strategy_id: int):
-        """
-        策略运行循环
-        
-        Args:
-            strategy_id: 策略ID
-        """
-        logger.info(f"Strategy {strategy_id} loop starting")
-        self._console_print(f"[strategy:{strategy_id}] loop initializing")
-        
-        # Auto-stop policy: prevent endless error spam when a strategy is no longer runnable
-        # (expired API keys, delisted symbols, SaaS禁止本机券商等).
-        try:
-            max_consecutive_errors = int(os.getenv("STRATEGY_MAX_CONSECUTIVE_ERRORS", "5"))
-        except Exception:
-            max_consecutive_errors = 5
-        if max_consecutive_errors < 1:
-            max_consecutive_errors = 1
-        consecutive_errors = 0
-        exit_reason: str = ""
+    def _preflight_live_strategy(self, strategy_id: int) -> None:
+        strategy = self._load_strategy(int(strategy_id))
+        if not strategy:
+            raise RuntimeError("strategyV2.strategyNotFound")
+        execution_mode = str(strategy.get("execution_mode") or "signal").strip().lower()
+        if execution_mode != "live":
+            return
 
-        def _set_db_stopped_best_effort(reason: str) -> None:
-            """Best-effort: mark strategy stopped to avoid zombie 'running' status."""
-            try:
+        user_id = int(strategy.get("user_id") or 0)
+        from app.services.strategy_live_guard import (
+            find_live_strategy_conflict,
+            live_conflict_message,
+            resolve_strategy_direction_mode,
+        )
+
+        trading_config = _json_object(strategy.get("trading_config"))
+        market_type = str(
+            strategy.get("market_type")
+            or trading_config.get("market_type")
+            or "spot"
+        ).strip().lower()
+        if market_type in {"future", "futures", "perp", "perpetual"}:
+            market_type = "swap"
+        if market_type != "swap":
+            conflict = find_live_strategy_conflict(strategy, user_id)
+            if conflict:
+                raise RuntimeError(live_conflict_message(conflict))
+            return
+
+        direction_mode = resolve_strategy_direction_mode(strategy)
+        from app.services.strategy_runtime.bot_type import resolve_bot_type
+
+        bot_type = resolve_bot_type(strategy, trading_config)
+        bot_params = (
+            trading_config.get("bot_params")
+            if isinstance(trading_config.get("bot_params"), dict)
+            else {}
+        )
+        grid_direction = str(
+            bot_params.get("gridDirection") or bot_params.get("grid_direction") or ""
+        ).strip().lower()
+        neutral_grid = bot_type == "grid" and grid_direction == "neutral"
+        if not direction_mode:
+            raise RuntimeError("strategyV2.directionModeRequired")
+
+        from app.services.exchange_execution import resolve_exchange_config
+        from app.services.grid.exchange_requirements import detect_hedge_position_mode
+        from app.services.live_trading.factory import create_client
+
+        exchange_config = resolve_exchange_config(
+            _json_object(strategy.get("exchange_config")),
+            user_id=user_id,
+        )
+        client = create_client(exchange_config, market_type=market_type)
+        is_hedge, label = detect_hedge_position_mode(
+            client,
+            symbol=str(strategy.get("symbol") or trading_config.get("symbol") or ""),
+            market_type=market_type,
+            exchange_config=exchange_config,
+        )
+        owns_both_legs = direction_mode in {"both", "neutral"} or neutral_grid
+        if owns_both_legs and is_hedge is not True:
+            raise RuntimeError(f"strategyV2.dualDirectionHedgeModeRequired:{label}")
+        if is_hedge is not True:
+            if is_hedge is None:
+                raise RuntimeError(f"strategyV2.hedgeModeUnknown:{label}")
+        conflict = find_live_strategy_conflict(
+            strategy,
+            user_id,
+            allow_opposite_leg=is_hedge is True and not owns_both_legs,
+        )
+        if conflict:
+            raise RuntimeError(live_conflict_message(conflict))
+
+    def wait_strategy_running(self, strategy_id: int, timeout: float = 3.0) -> Tuple[bool, str]:
+        strategy_id = int(strategy_id)
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while time.monotonic() < deadline:
+            with self.lock:
+                thread = self.running_strategies.get(strategy_id)
+                alive = bool(thread and thread.is_alive())
+            if not alive:
+                return False, self._last_exit_reason.pop(strategy_id, "") or "Strategy runtime exited during startup."
+            time.sleep(0.1)
+        return True, ""
+
+    def is_running(self, strategy_id: int) -> bool:
+        with self.lock:
+            self._discard_dead_threads()
+            thread = self.running_strategies.get(int(strategy_id))
+            return bool(thread and thread.is_alive())
+
+    def stop_strategy(self, strategy_id: int, *, persist_status: bool = True) -> bool:
+        strategy_id = int(strategy_id)
+        try:
+            # A resting grid owns exchange-side limit orders independently of the
+            # strategy thread.  Cancelling only the local runtime would leave
+            # those orders live after the UI reports the strategy as stopped.
+            # The shutdown helper is idempotent and ignores non-grid strategies.
+            from app.services.grid.runner import shutdown_grid_for_strategy
+
+            shutdown_grid_for_strategy(strategy_id)
+            if persist_status:
                 with get_db_connection() as db:
                     cur = db.cursor()
                     cur.execute(
-                        "UPDATE qd_strategies_trading SET status = 'stopped' WHERE id = %s AND status = 'running'",
-                        (int(strategy_id),),
+                        "UPDATE qd_strategies_trading SET status = 'stopped', updated_at = NOW() WHERE id = %s",
+                        (strategy_id,),
                     )
                     db.commit()
                     cur.close()
-            except Exception:
-                pass
-            try:
-                if reason:
-                    append_strategy_log(strategy_id, "error", f"Auto-stopped: {reason}")
-            except Exception:
-                pass
-
-        def _is_fatal_error(err: Exception, msg: str) -> bool:
-            # Config errors from data sources should stop immediately.
-            if isinstance(err, UnsupportedMarketError):
-                return True
-            m = (msg or "").lower()
-            if not m:
-                return False
-            # IBKR/MT5 disabled in SaaS/cloud installs.
-            if "disabled ibkr/mt5" in m or "已关闭 ibkr / mt5" in msg:
-                return True
-            # Common auth/permission failures (API key expired/invalid).
-            fatal_tokens = [
-                "invalid api", "api key", "apikey", "secret", "signature",
-                "authentication", "unauthorized", "forbidden", "permission",
-                "invalid_key", "invalid key",
-            ]
-            if any(t in m for t in fatal_tokens):
-                return True
-            # Symbol/product not found (delisted / not supported).
-            symbol_tokens = [
-                "symbol not found", "unknown symbol", "invalid symbol",
-                "instrument not found", "product not found", "does not exist",
-                "delist", "delisted", "not supported",
-            ]
-            if any(t in m for t in symbol_tokens):
-                return True
+            with self.lock:
+                self.running_strategies.pop(strategy_id, None)
+            append_strategy_log(strategy_id, "info", "Strategy stop requested")
+            return True
+        except Exception as exc:
+            logger.exception("Failed to stop strategy %s", strategy_id)
+            self._last_exit_reason[strategy_id] = str(exc)
             return False
 
+    def stop_strategy_with_policy(
+        self,
+        strategy_id: int,
+        *,
+        close_positions: bool = False,
+    ) -> Dict[str, Any]:
+        """Pause a strategy and optionally queue reduce-only closes for its owned legs."""
+        sid = int(strategy_id)
+        strategy = self._load_strategy(sid) or {}
+        positions: List[Dict[str, Any]] = []
+        run_id = 0
+        if close_positions:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    """
+                    SELECT symbol, side, size, entry_price, current_price, market_type
+                    FROM qd_strategy_positions
+                    WHERE strategy_id = %s AND size > 0
+                    ORDER BY symbol, side
+                    """,
+                    (sid,),
+                )
+                positions = [dict(row) for row in (cur.fetchall() or [])]
+                cur.execute(
+                    """
+                    SELECT id
+                    FROM strategy_runs
+                    WHERE strategy_id = %s
+                    ORDER BY CASE WHEN runtime_status IN ('running', 'recovering', 'paused') THEN 0 ELSE 1 END,
+                             id DESC
+                    LIMIT 1
+                    """,
+                    (sid,),
+                )
+                run_id = int((cur.fetchone() or {}).get("id") or 0)
+                cur.close()
+
+        stopped = self.stop_strategy(sid)
+        result: Dict[str, Any] = {
+            "success": bool(stopped),
+            "status": "stopped" if stopped else "running",
+            "close_requested": bool(close_positions),
+            "close_orders_queued": 0,
+            "close_errors": [],
+        }
+        if not stopped or not close_positions or not positions:
+            return result
+        if run_id <= 0:
+            result["success"] = False
+            result["close_errors"].append("strategyV2.closeRunIdentityMissing")
+            return result
+
+        trading_config = _json_object(strategy.get("trading_config"))
+        leverage = max(1.0, float(trading_config.get("leverage") or strategy.get("leverage") or 1.0))
+        notification_config = _json_object(strategy.get("notification_config"))
+        signal_ts = int(time.time())
+        for row in positions:
+            side = str(row.get("side") or "").strip().lower()
+            if side not in {"long", "short"}:
+                result["close_errors"].append("strategyV2.closePositionSideInvalid")
+                continue
+            price = float(row.get("current_price") or row.get("entry_price") or 0.0)
+            quantity = max(0.0, float(row.get("size") or 0.0))
+            if price <= 0 or quantity <= 0:
+                result["close_errors"].append("strategyV2.closePositionQuoteMissing")
+                continue
+            try:
+                pending_id = self.order_gateway.submit(LiveOrderRequest(
+                    strategy_id=sid,
+                    strategy_run_id=run_id,
+                    user_id=int(strategy.get("user_id") or 0),
+                    symbol=str(row.get("symbol") or ""),
+                    action="close_long" if side == "long" else "close_short",
+                    quantity=quantity,
+                    reference_price=price,
+                    signal_timestamp=signal_ts,
+                    market_type=str(row.get("market_type") or strategy.get("market_type") or "swap"),
+                    execution_mode="live",
+                    leverage=leverage,
+                    reason="user_stop_and_close",
+                    notification_config=notification_config,
+                    execution_algo="market",
+                    order_type="market",
+                ))
+                if pending_id:
+                    result["close_orders_queued"] += 1
+                else:
+                    result["close_errors"].append("strategyV2.closeOrderQueueFailed")
+            except Exception as exc:
+                logger.exception("Failed to queue stop-and-close for strategy %s", sid)
+                result["close_errors"].append(str(exc or "strategyV2.closeOrderQueueFailed"))
+        if result["close_errors"]:
+            result["success"] = False
+        return result
+
+    def _discard_dead_threads(self) -> None:
+        for strategy_id, thread in list(self.running_strategies.items()):
+            if not thread.is_alive():
+                self.running_strategies.pop(strategy_id, None)
+
+    def _run_strategy_loop(self, strategy_id: int) -> None:
+        current = threading.current_thread()
+        run_id = 0
+        exit_reason = "strategy stopped"
+        market_price_feed = None
         try:
-            # 加载策略配置
             strategy = self._load_strategy(strategy_id)
             if not strategy:
-                logger.error(f"Strategy {strategy_id} not found")
-                return
-            
-            stype = strategy.get('strategy_type') or ''
-            if stype not in ('IndicatorStrategy', 'ScriptStrategy'):
-                logger.error(f"Strategy {strategy_id} has unsupported strategy_type for realtime execution: {stype}")
-                return
-            is_script = stype == 'ScriptStrategy'
+                raise RuntimeError("strategyV2.strategyNotFound")
+            source_id, code = self._load_source(strategy)
+            program = compile_strategy_v2(code)
+            user_id = int(strategy.get("user_id") or 0)
+            trading_config = _json_object(strategy.get("trading_config"))
+            exchange_config = _json_object(strategy.get("exchange_config"))
+            execution_mode = str(strategy.get("execution_mode") or "signal").strip().lower()
+            if execution_mode not in {"signal", "live"}:
+                raise RuntimeError("strategyV2.invalidExecutionMode")
+            if execution_mode == "live":
+                from app.services.exchange_execution import resolve_exchange_config
 
-            # 初始化策略状态
-            trading_config = strategy['trading_config']
-            # `strict_mode` opts the strategy into "backtest-equivalent" semantics:
-            # closed-bar signals only (drop in-progress bar) and a confirmed exit
-            # signal (no aggressive intra-bar close). This reduces the drift
-            # between backtest and live but typically delays entries/exits by
-            # one full bar. Both knobs default to existing behaviour when
-            # strict_mode is unset.
-            if trading_config and bool(trading_config.get('strict_mode', False)):
-                trading_config.setdefault('exit_signal_mode', 'confirmed')
-            indicator_config = strategy.get('indicator_config') or {}
-            ai_model_config = strategy.get('ai_model_config') or {}
-            execution_mode = (strategy.get('execution_mode') or 'signal').strip().lower()
-            if execution_mode not in ['signal', 'live']:
-                execution_mode = 'signal'
-            strategy_mode = (strategy.get('strategy_mode') or 'signal').strip().lower()
-            is_bot_mode = strategy_mode == 'bot'
-            notification_config = strategy.get('notification_config') or {}
-            strategy_name = strategy.get('strategy_name') or f"strategy_{int(strategy_id)}"
-            # Strategy owner: used to scope cross-feature notifications (e.g. portfolio
-            # linkage) to the user who actually runs this strategy. Without it, a signal
-            # from user A's strategy would leak to every user holding the same symbol.
-            try:
-                strategy_user_id = int(strategy.get('user_id') or 0) or None
-            except (TypeError, ValueError):
-                strategy_user_id = None
-            symbol = trading_config.get('symbol', '')
-            timeframe = trading_config.get('timeframe', '1H')
-            
-            # 安全获取 leverage 和 trade_direction
-            try:
-                leverage_val = trading_config.get('leverage', 1)
-                if isinstance(leverage_val, (list, tuple)):
-                    leverage_val = leverage_val[0] if leverage_val else 1
-                leverage = float(leverage_val)
-            except:
-                logger.warning(f"Strategy {strategy_id} invalid leverage format, reset to 1: {trading_config.get('leverage')}")
-                leverage = 1.0
-            
-            # 获取市场类型，严格以策略配置为准，不再通过杠杆反推。
-            market_type = trading_config.get('market_type', 'swap')
-            if market_type not in ['swap', 'spot']:
-                logger.error(f"Strategy {strategy_id} invalid market_type={market_type} (only swap/spot supported); refusing to start")
-                return
-            if market_type == 'swap':
-                # 合约市场统一使用 swap（永续），避免 futures/delivery 混淆导致持仓/下单查错市场
-                logger.info(f"Strategy {strategy_id} derivatives trading; normalize market_type to: swap")
-            
-            # 根据市场类型限制杠杆
-            if market_type == 'spot':
-                leverage = 1.0  # 现货固定1倍杠杆
-            elif leverage < 1:
-                leverage = 1.0
-            elif leverage > 125:
-                leverage = 125.0
-                logger.warning(f"Strategy {strategy_id} leverage > 125; capped to 125")
-            
-            # 获取交易方向，现货只能做多
-            trade_direction = trading_config.get('trade_direction', 'long')
-            if market_type == 'spot':
-                trade_direction = 'long'  # 现货只能做多
-                logger.info(f"Strategy {strategy_id} spot trading; force trade_direction=long")
+                exchange_config = resolve_exchange_config(exchange_config, user_id=user_id)
 
-            # 获取市场类别（Crypto, USStock, Forex, Futures）
-            # 这决定了使用哪个数据源来获取价格和K线数据
-            market_category = (strategy.get('market_category') or 'Crypto').strip()
-            logger.info(f"Strategy {strategy_id} market_category: {market_category}")
+            service = StrategyV2BacktestService()
+            now = datetime.now(timezone.utc)
+            candidates, universe_id = service.resolve_candidates(
+                user_id=user_id,
+                manifest=program.manifest,
+                start_date=now - timedelta(days=7),
+                end_date=now,
+            )
+            account_exchange = str(
+                exchange_config.get("exchange_id") or exchange_config.get("exchangeId") or ""
+            ).strip().lower()
+            if execution_mode == "live" and account_exchange:
+                for member in candidates:
+                    if member.get("market") == "Crypto":
+                        member["exchange_id"] = account_exchange
+                        member["key"] = _member_key(member)
 
-            # 安全获取 initial_capital（横截面分支也需要）
-            try:
-                initial_capital_val = strategy.get('initial_capital', 1000)
-                if isinstance(initial_capital_val, (list, tuple)):
-                    initial_capital_val = initial_capital_val[0] if initial_capital_val else 1000
-                initial_capital = float(initial_capital_val)
-            except Exception:
-                logger.warning(f"Strategy {strategy_id} invalid initial_capital format, reset to 1000: {strategy.get('initial_capital')}")
-                initial_capital = 1000.0
-
-            indicator_id = None
-            indicator_code = ''
-            strategy_code = ''
-            on_init_script = None
-            on_bar_script = None
-
-            if is_script:
-                strategy_code = (strategy.get('strategy_code') or '').strip()
-                if not strategy_code:
-                    logger.error(f"Strategy {strategy_id} strategy_code is empty")
-                    return
-                if '\\n' in strategy_code and '\n' not in strategy_code:
-                    try:
-                        decoded = json.loads(f'"{strategy_code}"')
-                        if isinstance(decoded, str):
-                            strategy_code = decoded
-                    except Exception:
-                        strategy_code = (
-                            strategy_code.replace('\\n', '\n').replace('\\t', '\t').replace('\\r', '\r')
-                            .replace('\\"', '"').replace("\\'", "'").replace('\\\\', '\\')
-                        )
-                try:
-                    on_init_script, on_bar_script = compile_strategy_script_handlers(strategy_code)
-                except Exception as e:
-                    logger.error(f"Strategy {strategy_id} script compile failed: {e}")
-                    logger.error(traceback.format_exc())
-                    return
-            else:
-                indicator_config = strategy['indicator_config']
-                indicator_id = indicator_config.get('indicator_id')
-                indicator_code = indicator_config.get('indicator_code', '')
-                if not indicator_code and indicator_id:
-                    indicator_code = self._get_indicator_code_from_db(indicator_id)
-                if not indicator_code:
-                    logger.error(f"Strategy {strategy_id} indicator_code is empty")
-                    return
-                if not isinstance(indicator_code, str):
-                    indicator_code = str(indicator_code)
-                if '\\n' in indicator_code and '\n' not in indicator_code:
-                    try:
-                        decoded = json.loads(f'"{indicator_code}"')
-                        if isinstance(decoded, str):
-                            indicator_code = decoded
-                            logger.info(f"Strategy {strategy_id} decoded escaped indicator_code")
-                    except Exception as e:
-                        logger.warning(f"Strategy {strategy_id} JSON decode failed; falling back to manual unescape: {str(e)}")
-                        indicator_code = (
-                            indicator_code.replace('\\n', '\n').replace('\\t', '\t').replace('\\r', '\r')
-                            .replace('\\"', '"').replace("\\'", "'").replace('\\\\', '\\')
-                        )
-
-            # Check if this is a cross-sectional strategy（仅指标策略支持）
-            cs_strategy_type = trading_config.get('cs_strategy_type', 'single')
-            if (not is_script) and cs_strategy_type == 'cross_sectional':
-                self._run_cross_sectional_strategy_loop(
-                    strategy_id, strategy, trading_config, strategy['indicator_config'],
-                    ai_model_config, execution_mode, notification_config,
-                    strategy_name, market_category, market_type, leverage,
-                    initial_capital, indicator_code, indicator_id
-                )
-                return
-
-            if is_script and cs_strategy_type == 'cross_sectional':
-                logger.error(f"Strategy {strategy_id} ScriptStrategy does not support cross_sectional mode")
-                return
-
-            # 初始化交易所连接（信号模式下无需真实连接）
-            exchange = None
-
-            # Best-effort: query the real fee tier from the exchange (cached per strategy)
-            exchange_config = strategy.get('exchange_config') or {}
-            if exchange_config and exchange_config.get('api_key') or exchange_config.get('apiKey'):
-                try:
-                    self._query_exchange_fee_rate(strategy_id, exchange_config, symbol, market_type)
-                except Exception as e:
-                    logger.debug(f"Strategy {strategy_id} skipped fee-rate query: {e}")
-
-            # ============================================
-            # 初始化阶段：获取历史K线并计算指标
-            # ============================================
-            # logger.info(f"策略 {strategy_id} 初始化：获取历史K线数据...")
-            history_limit = int(os.getenv('K_LINE_HISTORY_GET_NUMBER', 500))
-            klines = self._fetch_latest_kline(symbol, timeframe, limit=history_limit, market_category=market_category)
-            if not klines or len(klines) < 2:
-                logger.error(f"Strategy {strategy_id} failed to fetch K-lines")
-                return
-            logger.info(rf'Strategy {strategy_id} history kline number: {len(klines)}')
-            
-            # 转换为DataFrame
-            df = self._klines_to_dataframe(klines)
-            if len(df) == 0:
-                logger.error(f"Strategy {strategy_id} K-lines are empty after normalization")
-                return
-
-            # ============================================
-            # 启动时：同步持仓状态，清理"幽灵持仓"
-            # ============================================
-            # 即使信号模式下，也要在启动时检查并清理用户在交易所手动平仓但数据库记录还在的情况
-            # 这样可以避免策略认为还有持仓而无法执行新的开仓信号
-            try:
-                logger.info(f"策略 {strategy_id} 启动时检查持仓同步...")
-                # 调用持仓同步逻辑（即使signal模式也要检查）
-                from app import get_pending_order_worker
-                worker = get_pending_order_worker()
-                if worker and hasattr(worker, '_sync_positions_best_effort'):
-                    worker._sync_positions_best_effort(target_strategy_id=strategy_id)
-                    logger.info(f"策略 {strategy_id} 启动时持仓同步完成")
-            except Exception as e:
-                logger.warning(f"策略 {strategy_id} 启动时持仓同步失败（不影响启动）: {e}")
-
-            # 获取当前持仓最高价（从本地数据库读取）
-            current_pos_list = self._get_current_positions(strategy_id, symbol)
-            initial_highest = 0.0
-            initial_position = 0  # 0=无持仓, 1=多头, -1=空头
-            initial_avg_entry_price = 0.0
-            initial_position_count = 0
-            initial_last_add_price = 0.0
-            
-            if current_pos_list:
-                pos = current_pos_list[0]  # 取第一个持仓（单向持仓模式）
-                initial_highest = float(pos.get('highest_price', 0) or 0)
-                pos_side = pos.get('side', 'long')
-                initial_position = 1 if pos_side == 'long' else -1
-                initial_avg_entry_price = float(pos.get('entry_price', 0) or 0)
-                initial_position_count = 1  # 简化处理，假设是单笔持仓
-                initial_last_add_price = initial_avg_entry_price
-
-            logger.info(
-                f"策略 {strategy_id} 持仓快照: count={len(current_pos_list)}, "
-                f"position={initial_position}, entry_price={initial_avg_entry_price}, highest={initial_highest}"
+            frequency = program.manifest.primary_frequency
+            history_days = live_history_days(
+                frequency,
+                int(program.manifest.warmup_bars or 0),
             )
 
-            script_ctx = None
-            last_script_closed_ts = None
-            if is_script:
-                script_ctx, last_script_closed_ts = self._init_script_strategy_context(
-                    strategy_id, df, trading_config, initial_capital
+            def fetch_frames() -> dict[str, pd.DataFrame]:
+                end = datetime.now(timezone.utc)
+                frames, skipped = service.fetch_frames(
+                    candidates,
+                    frequency,
+                    end - timedelta(days=history_days),
+                    end,
                 )
-                if on_init_script:
-                    self._hydrate_script_ctx_from_positions(
-                        script_ctx, strategy_id, symbol,
-                        initial_capital=initial_capital,
-                        current_price=(float(df['close'].iloc[-1]) if df is not None and len(df) > 0 else None),
+                if skipped:
+                    details = ", ".join(
+                        f"{item.get('symbol') or '?'}:{item.get('reason') or 'unavailable'}"
+                        for item in skipped[:5]
                     )
-                    try:
-                        on_init_script(script_ctx)
-                    except Exception as e:
-                        logger.error(f"Strategy {strategy_id} on_init error: {e}")
-                        logger.error(traceback.format_exc())
-                pending_signals, last_script_closed_ts = self._script_evaluate_new_closed_bar(
-                    df, script_ctx, on_bar_script, trade_direction,
-                    last_script_closed_ts, strategy_id, symbol, trading_config,
-                )
-                try:
-                    last_kline_time = int(df.index[-1].timestamp())
-                except Exception:
-                    last_kline_time = int(time.time())
-            else:
-                indicator_result = self._execute_indicator_with_prices(
-                    indicator_code, df, trading_config,
-                    initial_highest_price=initial_highest,
-                    initial_position=initial_position,
-                    initial_avg_entry_price=initial_avg_entry_price,
-                    initial_position_count=initial_position_count,
-                    initial_last_add_price=initial_last_add_price
-                )
-                if indicator_result is None:
-                    logger.error(f"Strategy {strategy_id} indicator execution failed")
-                    return
-                pending_signals = indicator_result.get('pending_signals', [])
-                last_kline_time = indicator_result.get('last_kline_time', 0)
+                    suffix = f" ({details})" if details else ""
+                    append_strategy_log(
+                        strategy_id,
+                        "warning",
+                        f"Skipped {len(skipped)} instrument(s) without usable market data{suffix}",
+                    )
+                if program.manifest.fundamental_dependencies:
+                    frames = get_fundamental_data_service().enrich_panel(frames, candidates)
+                    service.validate_fundamental_dependencies(frames, program.manifest)
+                if not frames:
+                    raise RuntimeError("strategyV2.noMarketData")
+                return frames
 
-            logger.info(f"Strategy {strategy_id} initialized; pending_signals={len(pending_signals)}")
-            if pending_signals:
-                logger.info(f"Initial signals: {pending_signals}")
+            def resolve_universe(reference: str, timestamp: pd.Timestamp) -> list[str]:
+                del reference
+                if not universe_id:
+                    return [str(item["key"]) for item in candidates]
+                members = service.universe_service.resolve_members(
+                    user_id,
+                    universe_id,
+                    as_of=timestamp.date(),
+                )
+                return [_member_key(item) for item in members]
+
+            frames = fetch_frames()
+            runtime_price_client: Dict[str, Any] = {}
+
+            def runtime_prices() -> dict[str, float]:
+                if execution_mode != "live":
+                    return self._live_prices(candidates)
+                return self._execution_account_prices(
+                    candidates,
+                    exchange_config,
+                    runtime_price_client,
+                )
+
+            initial_capital = float(
+                strategy.get("initial_capital") or trading_config.get("initial_capital") or 0
+            )
+            if initial_capital <= 0:
+                raise RuntimeError("strategyV2.invalidInitialCapital")
+            runtime_params = dict(trading_config.get("params") or {})
+            runtime_params.setdefault("execution_mode", execution_mode)
+            runtime_params.setdefault(
+                "commission",
+                self._to_ratio(trading_config.get("commission") or 0.001),
+            )
+            session = StrategyV2LiveSession(
+                code=code,
+                frames=frames,
+                initial_capital=initial_capital,
+                params=runtime_params,
+                universe_resolver=resolve_universe,
+                schedule_timezone=self._load_schedule_timezone(user_id),
+            )
+            primary = candidates[0]
+            runtime_run = ensure_strategy_run(
+                strategy_id=strategy_id,
+                user_id=user_id,
+                code=code,
+                parameter_snapshot=trading_config,
+                source_version_id=str(source_id),
+                exchange_id=str(primary.get("exchange_id") or account_exchange),
+                credential_id=int(
+                    exchange_config.get("credential_id") or 0
+                ),
+                symbol=str(primary.get("symbol") or ""),
+                market_type=str(primary.get("market_type") or "spot"),
+                position_mode=str(trading_config.get("position_mode") or ""),
+            )
+            run_id = int(runtime_run.strategy_run_id or 0)
+            last_prices: dict[str, float] = {}
+            last_price_seen_at: dict[str, float] = {}
+            self._heartbeat(strategy_id, run_id, primary, last_prices, 0)
+            from app.services.strategy_runtime.bot_type import resolve_bot_type
+
+            bot_type = resolve_bot_type(strategy, trading_config)
+            if bot_type:
+                # Keep all downstream risk helpers on the same canonical
+                # classification, including legacy executor_type deployments.
+                trading_config["bot_type"] = bot_type
+            if execution_mode == "live" and bot_type == "grid":
+                exit_reason = self._run_grid_resting_loop(
+                    strategy_id=strategy_id,
+                    strategy_run_id=run_id,
+                    current_thread=current,
+                    strategy_name=str(strategy.get("strategy_name") or f"strategy_{strategy_id}"),
+                    primary=primary,
+                    candidates=candidates,
+                    frames=frames,
+                    trading_config=trading_config,
+                    exchange_config=exchange_config,
+                    initial_capital=initial_capital,
+                    notification_config=_json_object(strategy.get("notification_config")),
+                )
+                return
+            price_feed_meta = {
+                "source": "exchange_rest",
+                "age_ms": 0,
+                "connected": False,
+            }
+            if execution_mode == "live" and account_exchange:
+                from app.services.market_price_stream import PublicMarketPriceFeed
+
+                market_price_feed = PublicMarketPriceFeed(
+                    exchange_id=account_exchange,
+                    market_type=str(primary.get("market_type") or "spot"),
+                    instruments=candidates,
+                    rest_fallback=runtime_prices,
+                )
+                market_price_feed.start()
+                rest_runtime_prices = runtime_prices
+
+                def runtime_prices() -> dict[str, float]:
+                    snapshot = market_price_feed.snapshot(
+                        max_age_seconds=float(
+                            trading_config.get("price_stale_after_seconds") or 10.0
+                        )
+                    )
+                    price_feed_meta.update({
+                        "source": snapshot.source,
+                        "age_ms": snapshot.age_ms,
+                        "connected": snapshot.connected,
+                    })
+                    return snapshot.prices or rest_runtime_prices()
+            state_store = RuntimeStateStore(
+                strategy_id=strategy_id,
+                strategy_run_id=run_id,
+                state_key="strategy_v2_session",
+            )
+            restored_state = state_store.load()
+            if restored_state:
+                session.restore_session_snapshot(restored_state)
+            else:
+                legacy_protection_store = RuntimeStateStore(
+                    strategy_id=strategy_id,
+                    strategy_run_id=run_id,
+                    state_key="protection",
+                )
+                session.restore_protection_snapshot(legacy_protection_store.load())
+            order_intent_service = OrderIntentService(
+                strategy_id=strategy_id,
+                strategy_run_id=run_id,
+            )
+
+            signal_poll = max(1.0, min(30.0, float(trading_config.get("data_poll_seconds") or 5)))
+            risk_tick = max(0.25, min(5.0, float(trading_config.get("risk_tick_seconds") or 1)))
+            price_stale_after = max(
+                risk_tick * 3.0,
+                min(30.0, float(trading_config.get("price_stale_after_seconds") or 10.0)),
+            )
+            next_signal_poll = 0.0
+            stale_price_logged = False
+            consecutive_errors = 0
+            strategy_name = str(strategy.get("strategy_name") or f"strategy_{strategy_id}")
+            notification_config = _json_object(strategy.get("notification_config"))
+            leverage = max(1.0, float(trading_config.get("leverage") or strategy.get("leverage") or 1))
+            from app.services.strategy_live_guard import resolve_strategy_direction_mode
+
+            direction_mode = resolve_strategy_direction_mode(strategy)
             append_strategy_log(
                 strategy_id,
                 "info",
-                f"Live loop ready {symbol} {timeframe}, pending signals: {len(pending_signals or [])}",
+                f"Strategy runtime ready: instruments={len(candidates)}, timeframe={frequency}, mode={execution_mode}",
             )
-            
-            # ============================================
-            # Main loop: unified tick cadence (default: 10s)
-            # ============================================
-            # One tick = fetch current price once + evaluate triggers once + (if needed) refresh K-lines / recalc indicator.
-            # Note: `pending_orders` scanning stays at 1s (see PendingOrderWorker) to reduce live dispatch latency.
-            try:
-                # Global-only (no per-strategy override)
-                tick_interval_sec = int(os.getenv('STRATEGY_TICK_INTERVAL_SEC', '10'))
-            except Exception:
-                tick_interval_sec = 10
-            if tick_interval_sec < 1:
-                tick_interval_sec = 1
 
-            last_tick_time = 0.0
-            last_kline_update_time = time.time()
-            
-            # 计算K线周期（秒）
-            from app.data_sources.base import TIMEFRAME_SECONDS
-            timeframe_seconds = TIMEFRAME_SECONDS.get(timeframe, 3600)
-            kline_update_interval = timeframe_seconds  # 每个K线周期更新一次
-            
-            while True:
+            while self._is_strategy_running(strategy_id, current):
+                cycle_started = time.monotonic()
                 try:
-                    # 检查策略状态
-                    if not self._is_strategy_running(strategy_id):
-                        logger.info(f"Strategy {strategy_id} stopped")
-                        break
-                    
-                    current_time = time.time()
-
-                    # Sleep until next tick to avoid CPU spin.
-                    if last_tick_time > 0:
-                        sleep_sec = (last_tick_time + tick_interval_sec) - current_time
-                        if sleep_sec > 0:
-                            time.sleep(min(sleep_sec, 1.0))
-                            continue
-                    last_tick_time = current_time
-
-                    # ============================================
-                    # 0. 虚拟持仓模式，无需同步交易所
-                    # ============================================
-                    # pass
-                    
-                    # ============================================
-                    # 1. Fetch current price once per tick
-                    # ============================================
-                    current_price = self._fetch_current_price(exchange, symbol, market_type=market_type, market_category=market_category)
-                    if current_price is None:
-                        logger.warning(f"Strategy {strategy_id} failed to fetch current price for {market_category}:{symbol}")
-                        consecutive_errors += 1
-                        if consecutive_errors >= max_consecutive_errors:
-                            exit_reason = (
-                                f"failed to fetch price for {market_category}:{symbol} "
-                                f"({consecutive_errors}/{max_consecutive_errors})"
+                    references = session.context.order_references()
+                    if references:
+                        session.context.update_order_statuses(
+                            order_intent_service.statuses_by_client_order_ids(references)
+                        )
+                    positions = self._positions_by_symbol(
+                        strategy_id,
+                        candidates,
+                        strategy=strategy,
+                    )
+                    fresh_prices = runtime_prices()
+                    price_clock = time.monotonic()
+                    for symbol_key, value in fresh_prices.items():
+                        if float(value or 0.0) > 0:
+                            last_prices[symbol_key] = float(value)
+                            last_price_seen_at[symbol_key] = price_clock
+                    active_prices = {
+                        symbol_key: value
+                        for symbol_key, value in last_prices.items()
+                        if price_clock - last_price_seen_at.get(symbol_key, 0.0)
+                        <= price_stale_after
+                    }
+                    if not active_prices:
+                        if not stale_price_logged:
+                            append_strategy_log(
+                                strategy_id,
+                                "warning",
+                                "Live price is stale; new entries and runtime exits are paused until recovery",
                             )
-                            logger.error(f"Strategy {strategy_id} {exit_reason}; stopping")
-                            self._console_print(f"[strategy:{strategy_id}] auto-stopping: {exit_reason}")
-                            _set_db_stopped_best_effort(exit_reason)
-                            break
-                        continue
-
-                    # ============================================
-                    # 2. 检查是否需要更新K线（每个K线周期更新一次，从API拉取）
-                    # ============================================
-                    if current_time - last_kline_update_time >= kline_update_interval:
-                        klines = self._fetch_latest_kline(symbol, timeframe, limit=history_limit, market_category=market_category)
-                        if klines and len(klines) >= 2:
-                            df = self._klines_to_dataframe(klines)
-                            if len(df) > 0:
-                                if is_script:
-                                    new_sig, last_script_closed_ts = self._script_evaluate_new_closed_bar(
-                                        df, script_ctx, on_bar_script, trade_direction,
-                                        last_script_closed_ts, strategy_id, symbol, trading_config,
-                                    )
-                                    pending_signals = new_sig
-                                    try:
-                                        last_kline_time = int(df.index[-1].timestamp())
-                                    except Exception:
-                                        last_kline_time = int(time.time())
-                                    last_kline_update_time = current_time
-                                else:
-                                    current_pos_list = self._get_current_positions(strategy_id, symbol)
-                                    initial_highest = 0.0
-                                    initial_position = 0
-                                    initial_avg_entry_price = 0.0
-                                    initial_position_count = 0
-                                    initial_last_add_price = 0.0
-
-                                    if current_pos_list:
-                                        pos = current_pos_list[0]
-                                        initial_highest = float(pos.get('highest_price', 0) or 0)
-                                        pos_side = pos.get('side', 'long')
-                                        initial_position = 1 if pos_side == 'long' else -1
-                                        initial_avg_entry_price = float(pos.get('entry_price', 0) or 0)
-                                        initial_position_count = 1
-                                        initial_last_add_price = initial_avg_entry_price
-
-                                    indicator_result = self._execute_indicator_with_prices(
-                                        indicator_code, df, trading_config,
-                                        initial_highest_price=initial_highest,
-                                        initial_position=initial_position,
-                                        initial_avg_entry_price=initial_avg_entry_price,
-                                        initial_position_count=initial_position_count,
-                                        initial_last_add_price=initial_last_add_price
-                                    )
-                                    if indicator_result:
-                                        pending_signals = indicator_result.get('pending_signals', [])
-                                        last_kline_time = indicator_result.get('last_kline_time', 0)
-                                        new_hp = indicator_result.get('new_highest_price', 0)
-
-                                        last_kline_update_time = current_time
-
-                                        if new_hp > 0 and current_pos_list:
-                                            current_close = float(df['close'].iloc[-1])
-                                            for p in current_pos_list:
-                                                self._update_position(
-                                                    strategy_id, p['symbol'], p['side'],
-                                                    float(p['size']), float(p['entry_price']),
-                                                    current_close,
-                                                    highest_price=new_hp
-                                                )
-                    else:
-                        # ============================================
-                        # 3. 非K线更新 tick
-                        # ============================================
-                        # 3a. Bot-mode scripts: evaluate on every tick (grid/martingale need real-time price tracking)
-                        if is_script and is_bot_mode and on_bar_script and script_ctx is not None:
-                            try:
-                                self._hydrate_script_ctx_from_positions(
-                                    script_ctx, strategy_id, symbol,
-                                    initial_capital=initial_capital,
-                                    current_price=float(current_price),
-                                )
-                                script_ctx._orders = []
-                                tick_bar = ScriptBar(
-                                    open=float(current_price),
-                                    high=float(current_price),
-                                    low=float(current_price),
-                                    close=float(current_price),
-                                    volume=0,
-                                    timestamp=int(time.time()),
-                                )
-                                on_bar_script(script_ctx, tick_bar)
-                                if script_ctx._orders:
-                                    tick_ts = pd.Timestamp.now(tz='UTC')
-                                    new_sig = self._script_orders_to_execution_signals(
-                                        script_ctx, trade_direction, float(current_price), tick_ts, trading_config,
-                                    )
-                                    if new_sig:
-                                        pending_signals = new_sig
-                                        self._persist_script_runtime_state(strategy_id, tick_ts, script_ctx._params)
-                                        logger.info(f"Strategy {strategy_id} bot tick -> {len(new_sig)} signal(s)")
-                                    else:
-                                        self._persist_script_runtime_state(strategy_id, None, script_ctx._params)
-                                else:
-                                    self._persist_script_runtime_state(strategy_id, None, script_ctx._params)
-                            except Exception as e:
-                                logger.warning(f"Strategy {strategy_id} bot tick on_bar error: {e}")
-
-                        # 3b. Indicator strategies: real-time recompute
-                        elif (not is_script) and 'df' in locals() and df is not None and len(df) > 0:
-                            try:
-                                realtime_df = df.copy()
-                                # `strict_mode` (default False) keeps the dataframe
-                                # exactly as upstream returned it. The default
-                                # behaviour paints the in-progress bar's
-                                # open/high/low/close with the current price so
-                                # indicators react sooner — this is the largest
-                                # source of "backtest vs. live drift" because the
-                                # backtester operates on closed bars only. When
-                                # users opt into strict mode we additionally
-                                # drop the in-progress bar so the indicator sees
-                                # the same bar sequence the backtester saw.
-                                strict_mode = bool(trading_config.get('strict_mode', False))
-                                if strict_mode:
-                                    try:
-                                        from app.data_sources.base import TIMEFRAME_SECONDS as _TFS
-                                        _tf_key = timeframe if timeframe in _TFS else str(timeframe).upper()
-                                        _tf_seconds = _TFS.get(_tf_key, 60)
-                                        if len(realtime_df) > 1:
-                                            _last_ts = float(realtime_df.index[-1].timestamp())
-                                            _now_ts = float(time.time())
-                                            _current_period_start = int(_now_ts // _tf_seconds) * _tf_seconds
-                                            if abs(_last_ts - _current_period_start) < 2:
-                                                realtime_df = realtime_df.iloc[:-1].copy()
-                                    except Exception as _strict_drop_e:
-                                        logger.debug(f"strict_mode last-bar drop skipped: {_strict_drop_e}")
-                                else:
-                                    realtime_df = self._update_dataframe_with_current_price(realtime_df, current_price, timeframe)
-
-                                current_pos_list = self._get_current_positions(strategy_id, symbol)
-                                initial_highest = 0.0
-                                initial_position = 0
-                                initial_avg_entry_price = 0.0
-                                initial_position_count = 0
-                                initial_last_add_price = 0.0
-
-                                if current_pos_list:
-                                    pos = current_pos_list[0]
-                                    initial_highest = float(pos.get('highest_price', 0) or 0)
-                                    pos_side = pos.get('side', 'long')
-                                    initial_position = 1 if pos_side == 'long' else -1
-                                    initial_avg_entry_price = float(pos.get('entry_price', 0) or 0)
-                                    initial_position_count = 1
-                                    initial_last_add_price = initial_avg_entry_price
-
-                                indicator_result = self._execute_indicator_with_prices(
-                                    indicator_code, realtime_df, trading_config,
-                                    initial_highest_price=initial_highest,
-                                    initial_position=initial_position,
-                                    initial_avg_entry_price=initial_avg_entry_price,
-                                    initial_position_count=initial_position_count,
-                                    initial_last_add_price=initial_last_add_price
-                                )
-                                if indicator_result:
-                                    pending_signals = indicator_result.get('pending_signals', [])
-                                    new_hp = indicator_result.get('new_highest_price', 0)
-
-                                    if new_hp > 0 and current_pos_list:
-                                        for p in current_pos_list:
-                                            self._update_position(
-                                                strategy_id, p['symbol'], p['side'],
-                                                float(p['size']), float(p['entry_price']),
-                                                current_price,
-                                                highest_price=new_hp
-                                            )
-                            except Exception as e:
-                                logger.warning(f"Strategy {strategy_id} realtime indicator recompute failed: {str(e)}")
-                    
-                    # ============================================
-                    # 4. Evaluate triggers once per tick
-                    # ============================================
-                    # 优化点4: 信号有效期清理 (Signal Expiration)
-                    current_ts = int(time.time())
-                    if pending_signals:
-                        expiration_threshold = timeframe_seconds * 2
-                        valid_signals = []
-                        for s in pending_signals:
-                            signal_time = s.get('timestamp', 0)
-                            if signal_time == 0 or (current_ts - signal_time) < expiration_threshold:
-                                valid_signals.append(s)
-                            else:
-                                logger.warning(f"Signal expired and removed: {s}")
-                        if len(valid_signals) != len(pending_signals):
-                            pending_signals = valid_signals
-
-                    # Unified cadence log: at most once per tick.
-                    if pending_signals:
-                        logger.info(f"[monitoring] strategy={strategy_id} price={current_price}, pending_signals={len(pending_signals)}")
-
-                    # 检查是否有待触发的信号
-                    triggered_signals = []
-                    signals_to_remove = []
-                        
-                    for signal_info in pending_signals:
-                        signal_type = signal_info.get('type')  # 'open_long', 'close_long', 'open_short', 'close_short'
-                        trigger_price = signal_info.get('trigger_price', 0)
-                        
-                        # 检查价格是否触发
-                        triggered = False
-
-                        # Bot-mode scripts (grid / DCA / martingale) handle their own
-                        # timing inside on_bar; execute signals immediately.
-                        if is_bot_mode:
-                            triggered = True
-
-                        # 【关键修复】平仓/止损止盈信号默认“立即触发”
-                        exit_trigger_mode = trading_config.get('exit_trigger_mode', 'immediate')  # 'immediate' or 'price'
-                        if signal_type in ['close_long', 'close_short'] and exit_trigger_mode == 'immediate':
-                            triggered = True
-                        
-                        # 【可选】开仓/加仓信号是否“立即触发”
-                        entry_trigger_mode = trading_config.get('entry_trigger_mode', 'price')  # 'price' or 'immediate'
-                        if signal_type in ['open_long', 'open_short', 'add_long', 'add_short'] and entry_trigger_mode == 'immediate':
-                            triggered = True
-
-                        if trigger_price > 0:
-                            if signal_type in ['open_long', 'close_short', 'add_long']:
-                                if current_price >= trigger_price:
-                                    triggered = True
-                            elif signal_type in ['open_short', 'close_long', 'add_short']:
-                                if current_price <= trigger_price:
-                                    triggered = True
-                        else:
-                            triggered = True
-                        
-                        if triggered:
-                            triggered_signals.append(signal_info)
-                            signals_to_remove.append(signal_info)
-
-                    # ============================================
-                    # 4.1 Server-side exits (config-driven): SL / TP / trailing
-                    # ============================================
-                    # Note: stop-loss is only applied when stop_loss_pct > 0. No default fallback.
-                    risk_tp = self._server_side_take_profit_or_trailing_signal(
-                        strategy_id=strategy_id,
-                        symbol=symbol,
-                        current_price=float(current_price),
-                        market_type=market_type,
-                        leverage=float(leverage),
-                        trading_config=trading_config,
-                        timeframe_seconds=int(timeframe_seconds or 60),
+                            stale_price_logged = True
+                    elif stale_price_logged:
+                        append_strategy_log(strategy_id, "info", "Live price feed recovered")
+                        stale_price_logged = False
+                    equity_positions: list[dict[str, Any]] = []
+                    positions_prices_fresh = True
+                    for position_key, position in positions.items():
+                        symbol_key, separator, suffix = str(position_key).rpartition("::")
+                        runtime_symbol = symbol_key if separator and suffix in {"long", "short"} else str(position_key)
+                        position_mark = active_prices.get(runtime_symbol)
+                        if abs(float(position.get("amount") or 0.0)) > 1e-12 and not position_mark:
+                            positions_prices_fresh = False
+                        equity_positions.append({
+                            "symbol": runtime_symbol,
+                            "side": position.get("side") or "long",
+                            "size": abs(float(position.get("amount") or 0.0)),
+                            "entry_price": position.get("avg_cost") or 0.0,
+                            "current_price": position_mark or 0.0,
+                        })
+                    current_equity = self._calculate_current_equity(
+                        strategy_id,
+                        initial_capital,
+                        current_positions=equity_positions,
+                        current_prices=active_prices,
                     )
-                    if risk_tp:
-                        triggered_signals.append(risk_tp)
-
-                    risk_sl = self._server_side_stop_loss_signal(
-                        strategy_id=strategy_id,
-                        symbol=symbol,
-                        current_price=float(current_price),
-                        market_type=market_type,
-                        leverage=float(leverage),
-                        trading_config=trading_config,
-                        timeframe_seconds=int(timeframe_seconds or 60),
+                    session.synchronize_positions(
+                        positions,
+                        total_value=current_equity,
                     )
-                    if risk_sl:
-                        triggered_signals.append(risk_sl)
-                        
-                    # 从待触发列表中移除已触发的信号
-                    for signal_info in signals_to_remove:
-                        if signal_info in pending_signals:
-                            pending_signals.remove(signal_info)
-                        
-                    # 执行触发的信号
-                    if triggered_signals:
-                        logger.info(f"Strategy {strategy_id} triggered signals: {triggered_signals}")
-
-                        current_positions = self._get_current_positions(strategy_id, symbol)
-                        state = self._position_state(current_positions)
-
-                        # Strict state machine + priority:
-                        # - Only allow signals matching current state (flat/long/short).
-                        # - Always prefer close_* over open_*/add_*.
-                        # - Bot-mode may need multiple state transitions in one tick
-                        #   (e.g. grid partial take-profit / reverse across levels),
-                        #   while indicator mode still executes at most one signal.
-                        if is_bot_mode:
-                            candidates = list(triggered_signals)
-                        else:
-                            candidates = [s for s in triggered_signals if self._is_signal_allowed(state, s.get('type'))]
-
-                        # If both directions are present while flat, choose by trade_direction (deterministic).
-                        if state == "flat" and candidates:
-                            td = (trade_direction or "both").strip().lower()
-                            if td == "long":
-                                candidates = [s for s in candidates if s.get("type") == "open_long"]
-                            elif td == "short":
-                                candidates = [s for s in candidates if s.get("type") == "open_short"]
-
-                        candidates = sorted(
-                            candidates,
-                            key=lambda s: (
-                                self._signal_priority(s.get("type")),
-                                int(s.get("timestamp") or 0),
-                                str(s.get("type") or ""),
-                            ),
+                    risk_timestamp = pd.Timestamp.now(tz="UTC")
+                    equity_intents, equity_messages, equity_stop_reason = (
+                        session.evaluate_equity_risk(timestamp=risk_timestamp)
+                        if active_prices and positions_prices_fresh
+                        else ([], [], "")
+                    )
+                    for message in equity_messages:
+                        append_strategy_log(strategy_id, "info", message)
+                    equity_submission_failed = False
+                    for intent in equity_intents:
+                        submitted = self._execute_strategy_v2_intent(
+                            strategy_id=strategy_id,
+                            strategy_name=strategy_name,
+                            intent=intent,
+                            frames=frames,
+                            candidates=candidates,
+                            initial_capital=initial_capital,
+                            leverage=leverage,
+                            execution_mode=execution_mode,
+                            notification_config=notification_config,
+                            trading_config=trading_config,
+                            exchange_config=exchange_config,
+                            signal_ts=self._intent_signal_timestamp(intent, risk_timestamp),
+                            strategy_run_id=run_id,
+                            current_price_override=active_prices.get(str(intent.symbol)),
+                            direction_mode=direction_mode,
+                        )
+                        if not submitted and intent.kind in {
+                            "target_quantity",
+                            "target_value",
+                            "target_percent",
+                        } and abs(float(intent.value or 0.0)) <= 1e-12:
+                            position_key = _runtime_position_key(
+                                intent.symbol,
+                                intent.position_side,
+                            )
+                            live_position = (
+                                positions.get(position_key)
+                                or positions.get(str(intent.symbol))
+                                or {}
+                            )
+                            # A portfolio limit may be crossed after a prior
+                            # cycle has already closed.  A zero-target order is
+                            # then a successful no-op, and the robot must still
+                            # enter the risk-stopped state instead of retrying
+                            # forever.
+                            submitted = abs(float(live_position.get("amount") or 0.0)) <= 1e-12
+                        equity_submission_failed = equity_submission_failed or not submitted
+                        if intent.client_order_id:
+                            session.context.update_order_statuses({
+                                intent.client_order_id: {
+                                    "client_order_id": intent.client_order_id,
+                                    "status": "submitted" if submitted else "rejected",
+                                },
+                            })
+                    if equity_stop_reason and equity_submission_failed:
+                        session.release_equity_risk_exit()
+                        append_strategy_log(
+                            strategy_id,
+                            "warning",
+                            f"Equity risk exit submission failed and will retry: {equity_stop_reason}",
                         )
 
-                        now_i = int(time.time())
-                        execution_batch: List[Dict[str, Any]] = []
-                        for s in candidates:
-                            stype = s.get("type")
-                            sts = int(s.get("timestamp") or 0)
-                            if (not is_bot_mode) and self._should_skip_signal_once_per_candle(
-                                strategy_id=strategy_id,
-                                symbol=symbol,
-                                signal_type=str(stype or ""),
-                                signal_ts=sts,
-                                timeframe_seconds=int(timeframe_seconds or 60),
-                                now_ts=now_i,
-                            ):
-                                continue
-                            execution_batch.append(s)
-                            if not is_bot_mode:
-                                break
+                    protection_intents = [] if equity_stop_reason else session.evaluate_protections(
+                        active_prices,
+                        timestamp=risk_timestamp,
+                    )
+                    for intent in protection_intents:
+                        submitted = self._execute_strategy_v2_intent(
+                            strategy_id=strategy_id,
+                            strategy_name=strategy_name,
+                            intent=intent,
+                            frames=frames,
+                            candidates=candidates,
+                            initial_capital=initial_capital,
+                            leverage=leverage,
+                            execution_mode=execution_mode,
+                            notification_config=notification_config,
+                            trading_config=trading_config,
+                            exchange_config=exchange_config,
+                            signal_ts=int(time.time()),
+                            strategy_run_id=run_id,
+                            current_price_override=active_prices.get(str(intent.symbol)),
+                            direction_mode=direction_mode,
+                        )
+                        if not submitted:
+                            session.release_protection_exit(
+                                intent.symbol,
+                                position_side=intent.position_side,
+                            )
+                        if intent.client_order_id:
+                            session.context.update_order_statuses({
+                                intent.client_order_id: {
+                                    "client_order_id": intent.client_order_id,
+                                    "status": "submitted" if submitted else "rejected",
+                                },
+                            })
 
-                        for selected in execution_batch:
-                            signal_type = selected.get('type')
-                            position_size = selected.get('position_size', 0)
-                            trigger_price = selected.get('trigger_price', current_price)
-                            execute_price = trigger_price if trigger_price > 0 else current_price
-                            signal_ts = int(selected.get("timestamp") or 0)
-                            current_positions = self._get_current_positions(strategy_id, symbol)
+                    # Suppress normal strategy orders for a symbol until its
+                    # asynchronous protection close has completed and the
+                    # strategy position snapshot becomes flat.
+                    protected = session.pending_protection_exit_symbols()
 
-                            if not self._is_signal_allowed(self._position_state(current_positions), signal_type):
-                                continue
-
-                            ok = self._execute_signal(
+                    # Realtime prices are an execution/risk input only. Normal
+                    # strategy entries and scale-ins remain completed-candle
+                    # driven through ``session.process(frames)`` below.
+                    pending_count = len(equity_intents) + len(protection_intents)
+                    if not equity_stop_reason and cycle_started >= next_signal_poll:
+                        frames = fetch_frames()
+                        intents, messages, timestamp = session.process(frames)
+                        intents = [
+                            intent
+                            for intent in intents
+                            if _runtime_position_key(
+                                intent.symbol,
+                                intent.position_side,
+                            ) not in protected
+                        ]
+                        pending_count += len(intents)
+                        for message in messages:
+                            append_strategy_log(strategy_id, "info", message)
+                        for intent in intents:
+                            submitted = self._execute_strategy_v2_intent(
                                 strategy_id=strategy_id,
                                 strategy_name=strategy_name,
-                                exchange=exchange,
-                                symbol=symbol,
-                                current_price=execute_price,
-                                signal_type=signal_type,
-                                position_size=position_size,
-                                signal_ts=signal_ts,
-                                current_positions=current_positions,
-                                trade_direction=trade_direction,
-                                leverage=leverage,
+                                intent=intent,
+                                frames=frames,
+                                candidates=candidates,
                                 initial_capital=initial_capital,
-                                market_type=market_type,
-                                market_category=market_category,
+                                leverage=leverage,
                                 execution_mode=execution_mode,
                                 notification_config=notification_config,
                                 trading_config=trading_config,
-                                ai_model_config=ai_model_config,
-                                stop_loss_price=selected.get("stop_loss_price"),
-                                take_profit_price=selected.get("take_profit_price"),
-                                signal_reason=selected.get("reason"),
-                                trailing_stop_price=selected.get("trailing_stop_price"),
+                                exchange_config=exchange_config,
+                                signal_ts=self._intent_signal_timestamp(intent, timestamp),
+                                strategy_run_id=run_id,
+                                direction_mode=direction_mode,
                             )
-                            if ok:
-                                logger.info(f"Strategy {strategy_id} signal executed: {signal_type} @ {execute_price}")
-                                append_strategy_log(
-                                    strategy_id,
-                                    "signal",
-                                    f"Signal submitted: {signal_type} @ {float(execute_price or 0):.6f}{self._signal_reason_log_suffix(selected)}",
-                                )
-                                # Notify portfolio positions linked to this symbol.
-                                # IMPORTANT: scope to the strategy owner only. Without
-                                # `user_id`, the callee would fan out to every user
-                                # holding the same symbol and leak the strategy name /
-                                # signal details across tenants.
-                                try:
-                                    from app.services.portfolio_monitor import notify_strategy_signal_for_positions
-                                    if strategy_user_id:
-                                        notify_strategy_signal_for_positions(
-                                            market=market_type or 'Crypto',
-                                            symbol=symbol,
-                                            signal_type=signal_type,
-                                            signal_detail=f"Strategy: {strategy_name}\nSignal: {signal_type}\nPrice: {execute_price:.4f}",
-                                            user_id=strategy_user_id,
-                                        )
-                                    else:
-                                        logger.warning(
-                                            f"Strategy {strategy_id} missing owner user_id; "
-                                            f"skipping portfolio linkage notification to avoid cross-user broadcast"
-                                        )
-                                except Exception as link_e:
-                                    logger.warning(f"Strategy signal linkage notification failed: {link_e}")
-                            else:
-                                logger.warning(f"Strategy {strategy_id} signal rejected/failed: {signal_type}")
-                                append_strategy_log(
-                                    strategy_id,
-                                    "error",
-                                    f"Signal rejected or not executed: {signal_type}",
-                                )
-
-                    # Update positions once per tick.
-                    self._update_positions(strategy_id, symbol, current_price)
-
-                    # Heartbeat for UI observability (once per tick).
-                    self._console_print(
-                        f"[strategy:{strategy_id}] tick price={float(current_price or 0.0):.8f} pending_signals={len(pending_signals or [])}"
+                            if intent.client_order_id:
+                                session.context.update_order_statuses({
+                                    intent.client_order_id: {
+                                        "client_order_id": intent.client_order_id,
+                                        "status": "submitted" if submitted else "rejected",
+                                    },
+                                })
+                        next_signal_poll = cycle_started + signal_poll
+                    state_store.save(session.session_snapshot())
+                    self._heartbeat(
+                        strategy_id,
+                        run_id,
+                        primary,
+                        last_prices,
+                        pending_count,
+                        loop_latency_ms=int((time.monotonic() - cycle_started) * 1000),
+                        status="healthy" if active_prices else "degraded",
+                        last_error="" if active_prices else "live_price_stale",
+                        price_source=str(price_feed_meta.get("source") or "exchange_rest"),
+                        price_age_ms=int(price_feed_meta.get("age_ms") or 0),
+                        trigger_mode=(
+                            "realtime_price"
+                            if bot_type in {"martingale", "layered_martingale"}
+                            else "closed_bar"
+                        ),
+                        fill_transport="private_stream_with_rest_reconciliation",
                     )
-                    # Tick heartbeat kept for console only; no longer persisted to qd_strategy_logs.
-
-                    # Successful tick: reset consecutive error counter.
-                    consecutive_errors = 0
-                    
-                except Exception as e:
-                    msg = str(e)
-                    consecutive_errors += 1
-                    logger.error(f"Strategy {strategy_id} loop error ({consecutive_errors}/{max_consecutive_errors}): {msg}")
-                    logger.error(traceback.format_exc())
-                    self._console_print(f"[strategy:{strategy_id}] loop error: {e}")
-                    try:
-                        append_strategy_log(strategy_id, "error", f"Loop error: {e}")
-                    except Exception:
-                        pass
-
-                    fatal = _is_fatal_error(e, msg)
-                    if fatal or consecutive_errors >= max_consecutive_errors:
-                        if fatal and isinstance(e, UnsupportedMarketError):
-                            exit_reason = (
-                                f"Unsupported market type: {getattr(e, 'market', '')}. "
-                                f"Please set strategy market_category/market to one of: "
-                                f"Crypto/USStock/CNStock/HKStock/Forex/Futures/MOEX."
-                            )
-                        else:
-                            exit_reason = msg if fatal else f"too many consecutive errors: {consecutive_errors}/{max_consecutive_errors}"
-                        logger.error(f"Strategy {strategy_id} auto-stopping due to {'fatal error' if fatal else 'error threshold'}: {exit_reason}")
-                        self._console_print(f"[strategy:{strategy_id}] auto-stopping: {exit_reason}")
-                        _set_db_stopped_best_effort(exit_reason)
+                    if equity_stop_reason and not equity_submission_failed:
+                        exit_reason = f"equity risk stopped: {equity_stop_reason}"
+                        self._last_exit_reason[strategy_id] = exit_reason
+                        append_strategy_log(strategy_id, "warning", exit_reason)
+                        self._mark_stopped(strategy_id)
                         break
-
-                    time.sleep(5)
-                    
-        except Exception as e:
-            logger.error(f"Strategy {strategy_id} crashed: {str(e)}")
-            logger.error(traceback.format_exc())
-            self._console_print(f"[strategy:{strategy_id}] fatal error: {e}")
-            try:
-                append_strategy_log(strategy_id, "error", f"Strategy thread fatal error: {e}")
-            except Exception:
-                pass
-            # Ensure DB state doesn't stay "running" on fatal crash.
-            try:
-                exit_reason = exit_reason or f"thread fatal error: {e}"
-                _set_db_stopped_best_effort(exit_reason)
-            except Exception:
-                pass
-        finally:
-            # 清理
-            with self.lock:
-                if strategy_id in self.running_strategies:
-                    del self.running_strategies[strategy_id]
-            # If the thread exited but DB still says running, mark it stopped to avoid zombie status.
-            try:
-                with get_db_connection() as db:
-                    cur = db.cursor()
-                    cur.execute("SELECT status FROM qd_strategies_trading WHERE id = %s", (int(strategy_id),))
-                    row = cur.fetchone() or {}
-                    cur.close()
-                if (row.get("status") or "").strip().lower() == "running":
-                    _set_db_stopped_best_effort(exit_reason or "strategy thread exited")
-            except Exception:
-                pass
-            self._console_print(f"[strategy:{strategy_id}] loop exited")
-            logger.info(f"Strategy {strategy_id} loop exited")
-            try:
-                append_strategy_log(strategy_id, "info", "Strategy execution loop exited")
-            except Exception:
-                pass
-    
-    def _sync_positions_with_exchange(self, strategy_id: int, exchange: Any, symbol: str, market_type: str):
-        """
-        [Depracated] 信号模式下无需同步交易所持仓
-        """
-        pass
-
-    def _load_strategy(self, strategy_id: int) -> Optional[Dict[str, Any]]:
-        """Load strategy config (local deployment: no encryption/decryption)."""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                query = """
-                    SELECT
-                        id, user_id, strategy_name, strategy_type, status,
-                        initial_capital, leverage, decide_interval,
-                        execution_mode, notification_config,
-                        indicator_config, exchange_config, trading_config, ai_model_config,
-                        market_category, strategy_mode, strategy_code
-                    FROM qd_strategies_trading
-                    WHERE id = %s
-                """
-                cursor.execute(query, (strategy_id,))
-                strategy = cursor.fetchone()
-                cursor.close()
-            
-            if strategy:
-                # 解析JSON字段
-                for field in ['indicator_config', 'trading_config', 'notification_config', 'ai_model_config']:
-                    if isinstance(strategy.get(field), str):
-                        try:
-                            strategy[field] = json.loads(strategy[field])
-                        except:
-                            strategy[field] = {}
-                
-                # exchange_config: local deployment stores plaintext JSON
-                exchange_config_str = strategy.get('exchange_config', '{}')
-                if isinstance(exchange_config_str, str) and exchange_config_str:
-                    try:
-                        strategy['exchange_config'] = json.loads(exchange_config_str)
-                    except Exception as e:
-                        logger.error(f"Strategy {strategy_id} failed to parse exchange_config: {str(e)}")
-                        # 尝试直接解析 JSON（向后兼容）
-                        try:
-                            strategy['exchange_config'] = json.loads(exchange_config_str)
-                        except:
-                            strategy['exchange_config'] = {}
-                else:
-                    strategy['exchange_config'] = {}
-            
-            return strategy
-            
-        except Exception as e:
-            logger.error(f"Failed to load strategy config: {str(e)}")
-            return None
-    
-    def _is_strategy_running(self, strategy_id: int) -> bool:
-        """
-        检查策略是否在运行
-        同时检查数据库状态和线程状态，避免重启后状态不一致
-        """
-        try:
-            # 1. 检查数据库状态
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                cursor.execute(
-                    "SELECT status FROM qd_strategies_trading WHERE id = %s",
-                    (strategy_id,)
-                )
-                result = cursor.fetchone()
-                cursor.close()
-                db_status = result and result.get('status') == 'running'
-            
-            # 2. 检查线程是否真的在运行
-            with self.lock:
-                thread = self.running_strategies.get(strategy_id)
-                thread_running = thread is not None and thread.is_alive()
-            
-            # 3. 如果数据库状态是running但线程不在运行，说明状态不一致（可能是重启后恢复失败）
-            if db_status and not thread_running:
-                logger.warning(f"Strategy {strategy_id} status mismatch: DB=running but thread not running. Updating DB status to stopped.")
-                # 更新数据库状态为stopped，避免策略"僵尸"状态
-                try:
-                    with get_db_connection() as db:
-                        cursor = db.cursor()
-                        cursor.execute(
-                            "UPDATE qd_strategies_trading SET status = 'stopped' WHERE id = %s",
-                            (strategy_id,)
+                    consecutive_errors = 0
+                except Exception as exc:
+                    if str(exc) == "strategyV2.noMarketData":
+                        next_signal_poll = cycle_started + signal_poll
+                        logger.warning(
+                            "Strategy %s temporarily has no usable market data",
+                            strategy_id,
                         )
-                        db.commit()
-                        cursor.close()
-                except Exception as e:
-                    logger.error(f"Failed to update strategy {strategy_id} status to stopped: {e}")
-                return False
-            
-            # 4. 只有数据库状态和线程状态都一致时才返回True
-            return db_status and thread_running
-        except Exception as e:
-            logger.error(f"Error checking strategy {strategy_id} running status: {e}")
-            return False
-    
-    def _init_exchange(
-        self,
-        exchange_config: Dict[str, Any],
-        market_type: str = None,
-        leverage: float = None,
-        strategy_id: int = None
-    ) -> Any:
-        """
-        占位：策略线程内不创建交易所 SDK 实例。
+                        append_strategy_log(
+                            strategy_id,
+                            "warning",
+                            "Runtime cycle skipped because no instrument has usable market data",
+                        )
+                        self._heartbeat(
+                            strategy_id,
+                            run_id,
+                            primary,
+                            last_prices,
+                            0,
+                            loop_latency_ms=int((time.monotonic() - cycle_started) * 1000),
+                            status="degraded",
+                            last_error=str(exc),
+                        )
+                        continue
+                    consecutive_errors += 1
+                    logger.exception("Strategy %s runtime cycle failed", strategy_id)
+                    append_strategy_log(strategy_id, "error", f"Runtime cycle failed: {exc}")
+                    self._heartbeat(
+                        strategy_id,
+                        run_id,
+                        primary,
+                        last_prices,
+                        0,
+                        loop_latency_ms=int((time.monotonic() - cycle_started) * 1000),
+                        status="degraded",
+                        last_error=str(exc),
+                    )
+                    if consecutive_errors >= 5:
+                        raise RuntimeError(f"strategyV2.repeatedRuntimeFailure:{exc}") from exc
+                remaining = risk_tick - (time.monotonic() - cycle_started)
+                if remaining > 0:
+                    time.sleep(remaining)
+        except Exception as exc:
+            exit_reason = str(exc)
+            self._last_exit_reason[strategy_id] = exit_reason
+            logger.exception("Strategy %s stopped after runtime failure", strategy_id)
+            append_strategy_log(strategy_id, "error", exit_reason)
+            self._mark_stopped(strategy_id)
+        finally:
+            if market_price_feed is not None:
+                market_price_feed.stop()
+            if run_id > 0:
+                finish_strategy_run(run_id, reason=exit_reason)
+            with self.lock:
+                if self.running_strategies.get(strategy_id) is current:
+                    self.running_strategies.pop(strategy_id, None)
 
-        实盘下单不经过本方法。信号经 _execute_exchange_order 写入 pending_orders，
-        由 PendingOrderWorker 使用 app.services.live_trading 下的直连 REST 客户端执行。
-        K 线/现价由 KlineService、DataSourceFactory 等数据层提供（该层可能使用 ccxt 拉行情，与下单解耦）。
-        """
-        return None
-    
-    def _query_exchange_fee_rate(
+    def _execute_strategy_v2_intent(
         self,
+        *,
         strategy_id: int,
+        strategy_name: str,
+        intent: OrderIntent,
+        frames: Dict[str, pd.DataFrame],
+        candidates: List[Dict[str, Any]],
+        initial_capital: float,
+        leverage: float,
+        execution_mode: str,
+        notification_config: Dict[str, Any],
+        trading_config: Dict[str, Any],
         exchange_config: Dict[str, Any],
-        symbol: str,
-        market_type: str = "swap",
-    ) -> Optional[Dict[str, float]]:
-        """Query and cache the account's real fee-rate from the exchange."""
-        with self._exchange_fee_cache_lock:
-            if strategy_id in self._exchange_fee_cache:
-                return self._exchange_fee_cache[strategy_id]
-        try:
-            from app.services.live_trading.factory import query_fee_rate
-            result = query_fee_rate(exchange_config, symbol, market_type=market_type)
-            with self._exchange_fee_cache_lock:
-                self._exchange_fee_cache[strategy_id] = result
-            if result:
-                logger.info(f"Strategy {strategy_id} exchange fee rate: maker={result['maker']}, taker={result['taker']}")
-            return result
-        except Exception as e:
-            logger.warning(f"Strategy {strategy_id} failed to query exchange fee rate: {e}")
-            with self._exchange_fee_cache_lock:
-                self._exchange_fee_cache[strategy_id] = None
-            return None
+        signal_ts: int,
+        strategy_run_id: int = 0,
+        current_price_override: float | None = None,
+        direction_mode: str = "",
+    ) -> bool:
+        member = next(
+            (item for item in candidates if str(item.get("key") or "") == str(intent.symbol)),
+            None,
+        )
+        if not member:
+            raise RuntimeError(f"strategyV2.instrumentNotFound:{intent.symbol}")
+        frame = frames.get(str(intent.symbol))
+        price = float(current_price_override or 0)
+        if price <= 0 and frame is not None and not frame.empty:
+            price = float(frame["close"].iloc[-1])
+        if price <= 0:
+            raise RuntimeError(f"strategyV2.priceUnavailable:{intent.symbol}")
 
-    def _fetch_latest_kline(self, symbol: str, timeframe: str, limit: int = 500, market_category: str = 'Crypto') -> List[Dict[str, Any]]:
-        """获取最新K线数据（优先从缓存获取）
-        
-        Args:
-            symbol: 交易对/代码
-            timeframe: 时间周期
-            limit: 数据条数
-            market_category: 市场类型 (Crypto, USStock, Forex, Futures)
-        """
-        try:
-            # 使用 KlineService 获取K线数据（自动处理缓存）
-            return self.kline_service.get_kline(
-                market=market_category,
-                symbol=symbol,
-                timeframe=timeframe,
-                limit=limit,
-                before_time=int(time.time())
+        symbol = str(member.get("symbol") or "")
+        positions = self._get_current_positions(strategy_id, symbol)
+        intent_position_side = str(intent.position_side or "").strip().lower()
+        if intent_position_side in {"long", "short"}:
+            positions = [
+                item for item in positions
+                if str(item.get("side") or "").strip().lower() == intent_position_side
+            ]
+        current_amount = sum(
+            (-1.0 if str(item.get("side") or "").lower() == "short" else 1.0)
+            * float(item.get("size") or 0)
+            for item in positions
+        )
+        market_type = str(member.get("market_type") or "spot").lower()
+        target_amount = self._target_amount(
+            intent,
+            current_amount,
+            initial_capital,
+            price,
+            leverage=leverage,
+            market_type=market_type,
+        )
+        if execution_mode == "live":
+            target_amount = self._direction_constrained_target(
+                target_amount,
+                direction_mode=direction_mode,
             )
-        except Exception as e:
-            logger.error(f"Failed to fetch K-lines for {market_category}:{symbol}: {str(e)}")
-            return []
-    
-    def _fetch_current_price(self, exchange: Any, symbol: str, market_type: str = None, market_category: str = 'Crypto') -> Optional[float]:
-        """获取当前价格 (根据 market_category 选择正确的数据源)
-        
-        Args:
-            exchange: 交易所实例（信号模式下为 None）
-            symbol: 交易对/代码
-            market_type: 交易类型 (swap/spot)
-            market_category: 市场类型 (Crypto, USStock, Forex, Futures)
-        """
-        # Local in-memory cache first
-        cache_key = f"{market_category}:{(symbol or '').strip().upper()}"
-        if cache_key and self._price_cache_ttl_sec > 0:
-            now = time.time()
+        if market_type == "spot" and target_amount < -1e-12:
+            raise RuntimeError("strategyV2.spotShortUnsupported")
+
+        closes_position = abs(target_amount) <= 1e-12 and abs(current_amount) > 1e-12
+        if abs(target_amount - current_amount) * price < MIN_LIVE_ORDER_NOTIONAL and not closes_position:
+            return False
+
+        requests = self._order_plan(current_amount, target_amount)
+        if (
+            execution_mode == "live"
+            and len(requests) > 1
+            and requests[0][0] in {"close_long", "close_short"}
+        ):
+            # Reversal orders are asynchronous.  Wait for the closing leg to
+            # fill and for the strategy ledger to synchronize before sizing
+            # the opposite entry.
+            requests = requests[:1]
+        submitted = False
+        for action, quantity in requests:
+            submitted = bool(self._execute_signal(
+                strategy_id=strategy_id,
+                strategy_name=strategy_name,
+                symbol=symbol,
+                current_price=price,
+                signal_type=action,
+                script_base_qty=quantity,
+                current_positions=positions,
+                leverage=leverage,
+                initial_capital=initial_capital,
+                market_type=market_type,
+                market_category=str(member.get("market") or ""),
+                execution_mode=execution_mode,
+                notification_config=notification_config,
+                trading_config=trading_config,
+                exchange_config=exchange_config,
+                signal_reason=str(intent.reason or "strategy"),
+                order_type=str(intent.order_type or "market"),
+                execution_algo=str(intent.execution_algo or "market"),
+                limit_price=float(intent.limit_price or 0.0),
+                maker_wait_sec=float(intent.maker_wait_sec or 0.0),
+                maker_offset_bps=float(intent.maker_offset_bps or 0.0),
+                protection=intent.protection.metadata() if intent.protection else {},
+                client_order_id=str(intent.client_order_id or ""),
+                signal_ts=signal_ts,
+                strategy_run_id=strategy_run_id,
+                price_exchange_id=str(member.get("exchange_id") or ""),
+            )) or submitted
+        return submitted
+
+    def _execute_signal(self, **values: Any) -> bool:
+        strategy_id = int(values["strategy_id"])
+        strategy = self._load_strategy(strategy_id) or {}
+        if str(values.get("execution_mode") or "signal").strip().lower() == "live":
+            from app.services.strategy_live_guard import (
+                StrategyDirectionModeViolation,
+                validate_strategy_signal_direction,
+            )
+
             try:
-                with self._price_cache_lock:
-                    item = self._price_cache.get(cache_key)
-                    if item:
-                        price, expiry = item
-                        if expiry > now:
-                            return float(price)
-                        # expired
-                        del self._price_cache[cache_key]
-            except Exception:
-                pass
-            
+                validate_strategy_signal_direction(strategy, values.get("signal_type"))
+            except StrategyDirectionModeViolation as exc:
+                message = f"Signal blocked by strategy direction guard: {exc}"
+                logger.warning("Strategy %s %s", strategy_id, message)
+                append_strategy_log(strategy_id, "warning", message)
+                return False
+            action = str(values.get("signal_type") or "").strip().lower()
+            market_type = str(values.get("market_type") or "swap").strip().lower()
+            if action in {"open_long", "add_long", "open_short", "add_short"}:
+                try:
+                    from app.services.exchange_execution import resolve_exchange_config
+                    from app.services.live_trading.leg_context import credential_id_from_exchange_config
+                    from app.services.live_trading.position_ownership import (
+                        is_position_leg_blocked,
+                        supports_position_coexistence,
+                    )
+
+                    resolved_exchange = resolve_exchange_config(
+                        _json_object(strategy.get("exchange_config")),
+                        user_id=int(strategy.get("user_id") or 0),
+                    )
+                    if supports_position_coexistence(
+                        market_type, str(resolved_exchange.get("exchange_id") or "")
+                    ) and is_position_leg_blocked(
+                        user_id=int(strategy.get("user_id") or 0),
+                        credential_id=int(credential_id_from_exchange_config(resolved_exchange) or 0),
+                        market_type=market_type,
+                        symbol=str(values.get("symbol") or ""),
+                        side="long" if action.endswith("_long") else "short",
+                    ):
+                        # The worker logged the state transition with full
+                        # quantities.  Suppress repeated queue/log churn until
+                        # a repair or successful reconciliation clears it.
+                        return False
+                except Exception as exc:
+                    logger.debug("Position drift queue check skipped for strategy %s: %s", strategy_id, exc)
+        quantity = float(values.get("script_base_qty") or 0)
+        reference_price = float(values.get("current_price") or 0)
+        initial_capital = float(values.get("initial_capital") or 0)
+        leverage = float(values.get("leverage") or 1)
+        nominal_capacity = initial_capital * max(1.0, leverage)
+        entry_pct = ((quantity * reference_price) / nominal_capacity * 100.0) if nominal_capacity > 0 else 0.0
+        from app.services.pending_orders.order_budget import strategy_order_budget_snapshot
+
+        budget = strategy_order_budget_snapshot(
+            action=str(values.get("signal_type") or ""),
+            quantity=quantity,
+            price=reference_price,
+            initial_capital=initial_capital,
+            leverage=leverage,
+            market_type=str(values.get("market_type") or "spot"),
+            current_positions=values.get("current_positions") or (),
+            buffer_ratio=float(
+                (_json_object(values.get("trading_config"))).get("order_budget_buffer_ratio")
+                or 0.02
+            ),
+        )
+        if not budget["allowed"]:
+            append_strategy_log(
+                strategy_id,
+                "error",
+                "Order rejected by strategy budget guard: "
+                f"action={budget['action']}, quantity={quantity:.12f}, price={reference_price:.8f}, "
+                f"order_notional={budget['order_notional']:.4f}, "
+                f"projected_notional={budget['projected_notional']:.4f}, "
+                f"limit={budget['limit']:.4f}, reason={budget['reason']}",
+            )
+            return False
+        request = LiveOrderRequest(
+            strategy_id=strategy_id,
+            strategy_run_id=int(values.get("strategy_run_id") or 0),
+            user_id=int(strategy.get("user_id") or 0),
+            symbol=str(values.get("symbol") or ""),
+            action=str(values.get("signal_type") or ""),
+            quantity=quantity,
+            reference_price=reference_price,
+            signal_timestamp=int(values.get("signal_ts") or time.time()),
+            market_type=str(values.get("market_type") or "spot"),
+            execution_mode=str(values.get("execution_mode") or "signal"),
+            leverage=leverage,
+            reason=str(values.get("signal_reason") or ""),
+            notification_config=dict(values.get("notification_config") or {}),
+            order_type=str(values.get("order_type") or "market"),
+            execution_algo=str(values.get("execution_algo") or "market"),
+            limit_price=float(values.get("limit_price") or 0.0),
+            maker_wait_sec=float(values.get("maker_wait_sec") or 0.0),
+            maker_offset_bps=float(values.get("maker_offset_bps") or 0.0),
+            protection=dict(values.get("protection") or {}),
+            client_order_id=str(values.get("client_order_id") or ""),
+            sizing={
+                "initial_capital": initial_capital,
+                "entry_pct": entry_pct,
+                "leverage": leverage,
+                "source": "strategy_v2",
+            },
+        )
+        inflight_check = getattr(self.order_gateway, "has_inflight", None)
+        if (
+            request.execution_mode == "live"
+            and callable(inflight_check)
+            and inflight_check(request)
+        ):
+            return False
+        pending_id = self.order_gateway.submit(request)
+        if pending_id:
+            append_strategy_log(
+                strategy_id,
+                "trade",
+                f"Order queued: {request.action} {request.symbol} quantity={request.quantity:.12f}",
+            )
+        return bool(pending_id)
+
+    def _run_grid_resting_loop(
+        self,
+        *,
+        strategy_id: int,
+        strategy_run_id: int,
+        current_thread: threading.Thread,
+        strategy_name: str,
+        primary: Dict[str, Any],
+        candidates: List[Dict[str, Any]],
+        frames: Dict[str, pd.DataFrame],
+        trading_config: Dict[str, Any],
+        exchange_config: Dict[str, Any],
+        initial_capital: float,
+        notification_config: Dict[str, Any],
+    ) -> str:
+        from app.services.grid.runner import GridRestingRunner
+        from app.services.live_trading.account_configuration import configure_derivatives_account
+        from app.services.live_trading.factory import create_client
+
+        symbol = str(primary.get("symbol") or "")
+        market_type = str(primary.get("market_type") or "swap").strip().lower()
+        market_category = str(primary.get("market") or "Crypto")
+        exchange_id = str(primary.get("exchange_id") or exchange_config.get("exchange_id") or "")
+        leverage = max(1.0, float(trading_config.get("leverage") or 1))
+        margin_mode = str(
+            trading_config.get("margin_mode") or trading_config.get("marginMode") or "cross"
+        )
+        client_holder: Dict[str, Any] = {}
+
+        def create_grid_client():
+            client = client_holder.get("client")
+            if client is None:
+                client = create_client(exchange_config, market_type=market_type)
+                if market_type == "swap":
+                    configure_derivatives_account(
+                        client,
+                        exchange_id=exchange_id,
+                        symbol=symbol,
+                        leverage=leverage,
+                        margin_mode=margin_mode,
+                    )
+                client_holder["client"] = client
+            return client
+
+        def enqueue_market(signal_type: str, quantity: float, price: float, reason: str) -> bool:
+            return self._execute_signal(
+                strategy_id=strategy_id,
+                strategy_name=strategy_name,
+                symbol=symbol,
+                current_price=float(price or 0),
+                signal_type=str(signal_type or ""),
+                script_base_qty=max(0.0, float(quantity or 0)),
+                leverage=leverage,
+                initial_capital=initial_capital,
+                market_type=market_type,
+                market_category=market_category,
+                execution_mode="live",
+                notification_config=notification_config,
+                trading_config=trading_config,
+                exchange_config=exchange_config,
+                signal_reason=str(reason or "grid"),
+                signal_ts=int(time.time()),
+                strategy_run_id=strategy_run_id,
+                price_exchange_id=exchange_id,
+            )
+
+        key = str(primary.get("key") or "")
+        frame = frames.get(key)
+        initial_prices = self._live_prices(candidates)
+        initial_price = float(initial_prices.get(key) or 0)
+        if initial_price <= 0 and frame is not None and not frame.empty:
+            initial_price = float(frame["close"].iloc[-1])
+        runtime_grid_config = self._materialize_grid_anchor(trading_config, initial_price)
+        grid_risk_store = RuntimeStateStore(
+            strategy_id=strategy_id,
+            strategy_run_id=strategy_run_id,
+            state_key="grid_equity_risk",
+        )
+        grid_risk_state = {
+            "peak_return": 0.0,
+            "trailing_armed": False,
+            **grid_risk_store.load(),
+        }
+
+        def evaluate_grid_risk(price: float) -> List[Dict[str, Any]]:
+            exits = self._grid_bot_risk_exits(
+                strategy_id=strategy_id,
+                symbol=symbol,
+                current_price=float(price),
+                trading_config=runtime_grid_config,
+                timeframe_seconds=60,
+                initial_capital=initial_capital,
+                risk_state=grid_risk_state,
+            )
+            grid_risk_store.save(grid_risk_state)
+            return exits
+
+        runner = GridRestingRunner(
+            strategy_id,
+            symbol,
+            runtime_grid_config,
+            exchange_config,
+            user_id=int((self._load_strategy(strategy_id) or {}).get("user_id") or 1),
+            initial_capital=initial_capital,
+            enqueue_market_fn=enqueue_market,
+            create_client_fn=create_grid_client,
+            risk_exit_fn=evaluate_grid_risk,
+        )
+        ok, message = runner.startup(initial_price, bars_df=frame)
+        if not ok:
+            raise RuntimeError(f"grid.startupFailed:{message}")
+        tick_seconds = max(0.25, min(5.0, float(trading_config.get("risk_tick_seconds") or 1)))
+        last_prices: dict[str, float] = {}
+        stale_logged = False
+        grid_exit_reason = "grid strategy stopped"
+        from app.services.market_price_stream import PublicMarketPriceFeed
+
+        grid_price_feed = PublicMarketPriceFeed(
+            exchange_id=exchange_id,
+            market_type=market_type,
+            instruments=candidates,
+            rest_fallback=lambda: self._execution_account_prices(
+                candidates,
+                exchange_config,
+                client_holder,
+            ),
+        )
+        grid_price_feed.start()
         try:
-            # 根据 market_category 选择正确的数据源
-            # 支持: Crypto, USStock, Forex, Futures
-            ticker = DataSourceFactory.get_ticker(market_category, symbol)
-            if ticker:
-                price = float(ticker.get('last') or ticker.get('close') or 0)
-                if price > 0:
-                    if cache_key and self._price_cache_ttl_sec > 0:
-                        try:
-                            with self._price_cache_lock:
-                                self._price_cache[cache_key] = (float(price), time.time() + self._price_cache_ttl_sec)
-                        except Exception:
-                            pass
-                    return price
-        except Exception as e:
-            logger.warning(f"Failed to fetch price for {market_category}:{symbol}: {e}")
-            
-        return None
+            while self._is_strategy_running(strategy_id, current_thread):
+                cycle_started = time.monotonic()
+                price_snapshot = grid_price_feed.snapshot(
+                    max_age_seconds=float(
+                        trading_config.get("price_stale_after_seconds") or 10.0
+                    )
+                )
+                prices = price_snapshot.prices
+                current_price = float(prices.get(key) or 0)
+                if current_price > 0:
+                    last_prices[key] = current_price
+                    runner.tick(current_price, high=current_price, low=current_price, bars_df=frame)
+                    if stale_logged:
+                        append_strategy_log(strategy_id, "info", "Live grid price feed recovered")
+                        stale_logged = False
+                elif not stale_logged:
+                    append_strategy_log(
+                        strategy_id,
+                        "warning",
+                        "Live grid price unavailable; risk checks are paused while exchange resting orders remain active",
+                    )
+                    stale_logged = True
+                grid_health = runner.operational_snapshot()
+                runtime_error = "" if current_price > 0 else "live_price_unavailable"
+                if not runtime_error:
+                    runtime_error = str(grid_health.get("error") or "")
+                self._heartbeat(
+                    strategy_id,
+                    strategy_run_id,
+                    primary,
+                    last_prices,
+                    int(grid_health.get("open_orders") or 0),
+                    loop_latency_ms=int((time.monotonic() - cycle_started) * 1000),
+                    status="healthy" if current_price > 0 and grid_health.get("healthy") else "degraded",
+                    last_error=runtime_error,
+                    price_source=price_snapshot.source,
+                    price_age_ms=price_snapshot.age_ms,
+                    trigger_mode="exchange_resting_orders",
+                    fill_transport="private_stream_with_rest_reconciliation",
+                )
+                if runner.should_stop:
+                    reason = runner.stop_reason or "grid strategy stopped"
+                    grid_exit_reason = reason
+                    self._last_exit_reason[strategy_id] = reason
+                    append_strategy_log(strategy_id, "warning", reason)
+                    self._mark_stopped(strategy_id)
+                    break
+                time.sleep(tick_seconds)
+        finally:
+            grid_price_feed.stop()
+            runner.shutdown()
+        return grid_exit_reason
+
+    @staticmethod
+    def _materialize_grid_anchor(
+        trading_config: Dict[str, Any],
+        initial_price: float,
+    ) -> Dict[str, Any]:
+        runtime_config = dict(trading_config or {})
+        grid_params = (
+            dict(runtime_config.get("bot_params") or {})
+            if isinstance(runtime_config.get("bot_params"), dict)
+            else {}
+        )
+        if not bool(grid_params.get("dynamicAnchor")) or initial_price <= 0:
+            return runtime_config
+        lower_ratio = float(grid_params.get("lowerPrice") or 0.0)
+        upper_ratio = float(grid_params.get("upperPrice") or 0.0)
+        reference = (lower_ratio + upper_ratio) / 2.0
+        if lower_ratio <= 0 or upper_ratio <= 0 or reference <= 0:
+            return runtime_config
+        grid_params["lowerPrice"] = initial_price * lower_ratio / reference
+        grid_params["upperPrice"] = initial_price * upper_ratio / reference
+        grid_params["dynamicAnchor"] = False
+        runtime_config["bot_params"] = grid_params
+        return runtime_config
+
+    @staticmethod
+    def _to_ratio(value: Any) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return min(1.0, max(0.0, number / 100.0))
+
+    @staticmethod
+    def _code_risk_settings(trading_config: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any], str]:
+        config = trading_config if isinstance(trading_config, dict) else {}
+        code = config.get("_strategy_cfg_from_code")
+        code_config = code if isinstance(code, dict) else {}
+        risk = code_config.get("risk")
+        risk_config = risk if isinstance(risk, dict) else {}
+        return config, risk_config, str(code_config.get("exitOwner") or "engine").strip().lower()
+
+    @classmethod
+    def _risk_ratio(cls, config: Dict[str, Any], risk: Dict[str, Any], code_key: str, config_key: str) -> float:
+        if code_key in risk:
+            try:
+                return min(1.0, max(0.0, float(risk.get(code_key) or 0.0)))
+            except (TypeError, ValueError):
+                return 0.0
+        return cls._to_ratio(config.get(config_key))
 
     def _server_side_stop_loss_signal(
         self,
+        *,
         strategy_id: int,
         symbol: str,
         current_price: float,
-        market_type: str,
-        leverage: float,
         trading_config: Dict[str, Any],
-        timeframe_seconds: int,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        服务端兜底止损：当价格穿透止损线时，直接生成 close_long/close_short 信号。
-
-        目的：防止“指标回放逻辑导致最后一根K线没有 close_* 信号”或“插针反弹导致二次触发条件不满足”时不止损。
-        """
-        try:
-            if trading_config is None:
-                return None
-
-            if not self._is_server_side_exit_enabled(trading_config, 'enable_server_side_stop_loss'):
-                return None
-
-            # 获取当前持仓（使用本地数据库记录作为风控依据）
-            current_positions = self._get_current_positions(strategy_id, symbol)
-            if not current_positions:
-                return None
-
-            pos = current_positions[0]
-            side = pos.get('side')
-            if side not in ['long', 'short']:
-                return None
-
-            entry_price = float(pos.get('entry_price', 0) or 0)
-            if entry_price <= 0 or current_price <= 0:
-                return None
-
-            # Stop-loss is config-driven: if stop_loss_pct is not set or <= 0, do NOT stop-loss.
-            sl_cfg = trading_config.get('stop_loss_pct', 0)
-            sl = 0.0
-            try:
-                sl_cfg = float(sl_cfg or 0)
-                if sl_cfg > 1:
-                    sl = sl_cfg / 100.0
-                else:
-                    sl = sl_cfg
-            except Exception:
-                sl = 0.0
-
-            if sl <= 0:
-                return None
-
-            # Align with backtest semantics: risk percentages are defined on margin PnL,
-            # so we convert to price move threshold by dividing by leverage.
-            lev = max(1.0, float(leverage or 1.0))
-            sl = sl / lev
-
-            # Use candle start timestamp to deduplicate exit attempts within a candle.
-            now_ts = int(time.time())
-            tf = int(timeframe_seconds or 60)
-            candle_ts = int(now_ts // tf) * tf
-
-            # 多头：跌破止损线
-            if side == 'long':
-                stop_line = entry_price * (1 - sl)
-                if current_price <= stop_line:
-                    return {
-                        'type': 'close_long',
-                        'trigger_price': 0,  # 立即触发（由 exit_trigger_mode 控制）
-                        'position_size': 0,
-                        'timestamp': candle_ts,
-                        'reason': 'server_stop_loss',
-                        'stop_loss_price': stop_line,
-                    }
-            # 空头：突破止损线
-            elif side == 'short':
-                stop_line = entry_price * (1 + sl)
-                if current_price >= stop_line:
-                    return {
-                        'type': 'close_short',
-                        'trigger_price': 0,
-                        'position_size': 0,
-                        'timestamp': candle_ts,
-                        'reason': 'server_stop_loss',
-                        'stop_loss_price': stop_line,
-                    }
-
+        timeframe_seconds: int = 60,
+        **_: Any,
+    ):
+        config, risk, exit_owner = self._code_risk_settings(trading_config)
+        bot_type = str(config.get("bot_type") or "").strip().lower()
+        if bot_type in {"grid", "dca"}:
             return None
-        except Exception as e:
-            logger.warning(f"Strategy {strategy_id} server-side stop-loss check failed: {str(e)}")
+        if exit_owner != "engine" or config.get("enable_server_side_stop_loss") is False:
             return None
+        stop_ratio = self._risk_ratio(config, risk, "stopLossPct", "stop_loss_pct")
+        price = float(current_price or 0.0)
+        if stop_ratio <= 0 or price <= 0:
+            return None
+        candle = int(time.time()) // max(1, int(timeframe_seconds or 60)) * max(1, int(timeframe_seconds or 60))
+        for position in self._get_current_positions(strategy_id, symbol):
+            side = str(position.get("side") or "").strip().lower()
+            entry = float(position.get("entry_price") or 0.0)
+            size = abs(float(position.get("size") or 0.0))
+            if side not in {"long", "short"} or entry <= 0 or size <= 0:
+                continue
+            adverse = (entry - price) / entry if side == "long" else (price - entry) / entry
+            if adverse + 1e-12 < stop_ratio:
+                continue
+            return {
+                "type": f"close_{side}",
+                "position_size": size,
+                "timestamp": candle,
+                "reason": "server_stop_loss",
+                "trigger_price": price,
+                "matched_entry_price": entry,
+            }
+        return None
 
     def _server_side_take_profit_or_trailing_signal(
         self,
+        *,
         strategy_id: int,
         symbol: str,
         current_price: float,
-        market_type: str,
-        leverage: float,
         trading_config: Dict[str, Any],
-        timeframe_seconds: int,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Server-side exits driven by trading_config (no indicator script required):
-        - Fixed take-profit: take_profit_pct
-        - Trailing stop: trailing_enabled + trailing_stop_pct + trailing_activation_pct
-
-        Semantics align with BacktestService:
-        - Percentages are defined on margin PnL; effective price threshold = pct / leverage.
-        - When trailing is enabled, fixed take-profit is disabled to avoid ambiguity.
-        """
-        try:
-            if not trading_config:
-                return None
-
-            if not self._is_server_side_exit_enabled(trading_config, 'enable_server_side_take_profit'):
-                return None
-
-            current_positions = self._get_current_positions(strategy_id, symbol)
-            if not current_positions:
-                return None
-
-            pos = current_positions[0]
-            side = (pos.get('side') or '').strip().lower()
-            if side not in ['long', 'short']:
-                return None
-
-            entry_price = float(pos.get('entry_price', 0) or 0)
-            if entry_price <= 0 or current_price <= 0:
-                return None
-
-            lev = max(1.0, float(leverage or 1.0))
-
-            tp = self._to_ratio(trading_config.get('take_profit_pct'))
-            trailing_enabled = bool(trading_config.get('trailing_enabled'))
-            trailing_pct = self._to_ratio(trading_config.get('trailing_stop_pct'))
-            trailing_act = self._to_ratio(trading_config.get('trailing_activation_pct'))
-
-            tp_eff = (tp / lev) if tp > 0 else 0.0
-            trailing_pct_eff = (trailing_pct / lev) if trailing_pct > 0 else 0.0
-            trailing_act_eff = (trailing_act / lev) if trailing_act > 0 else 0.0
-
-            # Conflict rule: when trailing is enabled, fixed TP is disabled.
-            if trailing_enabled and trailing_pct_eff > 0:
-                tp_eff = 0.0
-                # If activationPct is missing, reuse take_profit_pct as activation threshold.
-                if trailing_act_eff <= 0 and tp > 0:
-                    trailing_act_eff = tp / lev
-
-            now_ts = int(time.time())
-            tf = int(timeframe_seconds or 60)
-            candle_ts = int(now_ts // tf) * tf
-
-            # Highest/lowest tracking (persisted in DB so restart continues trailing correctly)
-            try:
-                hp = float(pos.get('highest_price') or 0.0)
-            except Exception:
-                hp = 0.0
-            try:
-                lp = float(pos.get('lowest_price') or 0.0)
-            except Exception:
-                lp = 0.0
-
-            if hp <= 0:
-                hp = entry_price
-            hp = max(hp, float(current_price))
-
-            if lp <= 0:
-                lp = entry_price
-            lp = min(lp, float(current_price))
-
-            # Persist best-effort
-            try:
-                self._update_position(
-                    strategy_id=strategy_id,
-                    symbol=pos.get('symbol') or symbol,
-                    side=side,
-                    size=float(pos.get('size') or 0.0),
-                    entry_price=entry_price,
-                    current_price=float(current_price),
-                    highest_price=hp,
-                    lowest_price=lp,
-                )
-            except Exception:
-                pass
-
-            # 1) Trailing stop
-            if trailing_enabled and trailing_pct_eff > 0:
-                if side == 'long':
-                    active = True
-                    if trailing_act_eff > 0:
-                        active = hp >= entry_price * (1 + trailing_act_eff)
-                    if active:
-                        stop_line = hp * (1 - trailing_pct_eff)
-                        if current_price <= stop_line:
-                            return {
-                                'type': 'close_long',
-                                'trigger_price': 0,
-                                'position_size': 0,
-                                'timestamp': candle_ts,
-                                'reason': 'server_trailing_stop',
-                                'trailing_stop_price': stop_line,
-                                'highest_price': hp,
-                            }
-                else:
-                    active = True
-                    if trailing_act_eff > 0:
-                        active = lp <= entry_price * (1 - trailing_act_eff)
-                    if active:
-                        stop_line = lp * (1 + trailing_pct_eff)
-                        if current_price >= stop_line:
-                            return {
-                                'type': 'close_short',
-                                'trigger_price': 0,
-                                'position_size': 0,
-                                'timestamp': candle_ts,
-                                'reason': 'server_trailing_stop',
-                                'trailing_stop_price': stop_line,
-                                'lowest_price': lp,
-                            }
-
-            # 2) Fixed take-profit (only when trailing is disabled)
-            if tp_eff > 0:
-                if side == 'long':
-                    tp_line = entry_price * (1 + tp_eff)
-                    if current_price >= tp_line:
-                        return {
-                            'type': 'close_long',
-                            'trigger_price': 0,
-                            'position_size': 0,
-                            'timestamp': candle_ts,
-                            'reason': 'server_take_profit',
-                            'take_profit_price': tp_line,
-                        }
-                else:
-                    tp_line = entry_price * (1 - tp_eff)
-                    if current_price <= tp_line:
-                        return {
-                            'type': 'close_short',
-                            'trigger_price': 0,
-                            'position_size': 0,
-                            'timestamp': candle_ts,
-                            'reason': 'server_take_profit',
-                            'take_profit_price': tp_line,
-                        }
-
+        timeframe_seconds: int = 60,
+        **_: Any,
+    ):
+        config, risk, exit_owner = self._code_risk_settings(trading_config)
+        if str(config.get("bot_type") or "").strip().lower() in {"grid", "dca"}:
             return None
-        except Exception:
+        if exit_owner != "engine" or config.get("enable_server_side_take_profit") is False:
             return None
+        price = float(current_price or 0.0)
+        if price <= 0:
+            return None
+        take_ratio = self._risk_ratio(config, risk, "takeProfitPct", "take_profit_pct")
+        trailing_data = risk.get("trailing") if isinstance(risk.get("trailing"), dict) else {}
+        trailing_enabled = bool(trailing_data.get("enabled", config.get("trailing_stop_enabled", False)))
+        trailing_ratio = (
+            min(1.0, max(0.0, float(trailing_data.get("pct") or 0.0)))
+            if "pct" in trailing_data
+            else self._to_ratio(config.get("trailing_stop_pct"))
+        )
+        activation_ratio = (
+            min(1.0, max(0.0, float(trailing_data.get("activationPct") or 0.0)))
+            if "activationPct" in trailing_data
+            else self._to_ratio(config.get("trailing_activation_pct"))
+        )
+        candle = int(time.time()) // max(1, int(timeframe_seconds or 60)) * max(1, int(timeframe_seconds or 60))
+        fee_rate = self._to_ratio(config.get("commission"))
+        from app.utils.risk_guard import trailing_exit_locks_net_profit
 
-    def _is_server_side_exit_enabled(self, trading_config: Optional[Dict[str, Any]], config_key: str) -> bool:
-        """
-        Determine if a server-side exit (SL/TP) should be active.
-
-        For non-bot strategies: enabled by default (historical behavior).
-        For bot strategies: enabled only when the corresponding pct value > 0,
-        since the user explicitly configured it in the risk form.
-        Bot TP/SL from bot_params is applied by the script after ctx._params merge;
-        top-level take_profit_pct/stop_loss_pct still enable server-side exits (margin-PnL semantics).
-        """
-        tc = trading_config if isinstance(trading_config, dict) else {}
-        bot_type = str(tc.get('bot_type') or '').strip().lower()
-
-        if config_key in tc:
-            v = tc[config_key]
-            if isinstance(v, str):
-                return v.strip().lower() not in ['0', 'false', 'no', 'off']
-            return bool(v)
-
-        if not bot_type:
-            return True
-
-        if config_key == 'enable_server_side_stop_loss':
-            pct = float(tc.get('stop_loss_pct') or 0)
-            return pct > 0
-        if config_key == 'enable_server_side_take_profit':
-            pct = float(tc.get('take_profit_pct') or 0)
-            return pct > 0
-
-        return False
-    
-    def _klines_to_dataframe(self, klines: List[Dict[str, Any]]) -> pd.DataFrame:
-        """将K线数据转换为DataFrame"""
-        if not klines:
-            # 返回空的 DataFrame，包含正确的列
-            return pd.DataFrame(columns=['open', 'high', 'low', 'close', 'volume'])
-        
-        # 创建 DataFrame
-        df = pd.DataFrame(klines)
-        
-        # Convert time column.
-        # IMPORTANT: use UTC tz-aware index to avoid timezone skew when computing candle boundaries.
-        if 'time' in df.columns:
-            df['time'] = pd.to_datetime(df['time'], unit='s', utc=True)
-            df = df.set_index('time')
-        elif 'timestamp' in df.columns:
-            df['timestamp'] = pd.to_datetime(df['timestamp'], unit='s', utc=True)
-            df = df.set_index('timestamp')
-        
-        # 确保只包含需要的列
-        required_columns = ['open', 'high', 'low', 'close', 'volume']
-        available_columns = [col for col in required_columns if col in df.columns]
-        if not available_columns:
-            logger.warning("K-lines are missing required columns")
-            return pd.DataFrame(columns=required_columns)
-        
-        df = df[available_columns]
-        
-        # 强制转换所有数值列为 float64 类型
-        for col in ['open', 'high', 'low', 'close', 'volume']:
-            if col in df.columns:
-                # 先转换为数值类型，然后强制转换为 float64
-                df[col] = pd.to_numeric(df[col], errors='coerce').astype('float64')
-        
-        # 删除包含 NaN 的行
-        df = df.dropna()
-        
-        return df
-
-    def _update_dataframe_with_current_price(self, df: pd.DataFrame, current_price: float, timeframe: str) -> pd.DataFrame:
-        """
-        使用当前价格更新DataFrame的最后一根K线（用于实时计算）
-        """
-        if df is None or len(df) == 0:
-            return df
-            
-        try:
-            # 获取最后一根K线的时间
-            last_time = df.index[-1]
-            
-            # 计算当前时间对应的K线起始时间
-            from app.data_sources.base import TIMEFRAME_SECONDS
-            timeframe_key = timeframe
-            if timeframe_key not in TIMEFRAME_SECONDS:
-                timeframe_key = str(timeframe_key).upper()
-            if timeframe_key not in TIMEFRAME_SECONDS:
-                timeframe_key = str(timeframe_key).lower()
-            tf_seconds = TIMEFRAME_SECONDS.get(timeframe_key, 60)
-            
-            # Use epoch seconds directly to avoid naive datetime timezone conversion issues.
-            last_ts = float(last_time.timestamp())
-            now_ts = float(time.time())
-            
-            # 计算当前价格所属的 K 线开始时间
-            current_period_start = int(now_ts // tf_seconds) * tf_seconds
-            
-            # 检查最后一根K线是否就是当前周期的
-            if abs(last_ts - current_period_start) < 2:
-                # 更新最后一根
-                df.iloc[-1, df.columns.get_loc('close')] = current_price
-                df.iloc[-1, df.columns.get_loc('high')] = max(df.iloc[-1]['high'], current_price)
-                df.iloc[-1, df.columns.get_loc('low')] = min(df.iloc[-1]['low'], current_price)
-            elif current_period_start > last_ts:
-                # 追加新行
-                new_row = pd.DataFrame({
-                    'open': [current_price],
-                    'high': [current_price],
-                    'low': [current_price],
-                    'close': [current_price],
-                    'volume': [0.0]
-                }, index=[pd.to_datetime(current_period_start, unit='s', utc=True)])
-                
-                df = pd.concat([df, new_row])
-            
-            return df
-            
-        except Exception as e:
-            logger.error(f"Failed to update realtime candle: {str(e)}")
-            return df
-    
-    def _execute_indicator_with_prices(
-        self, indicator_code: str, df: pd.DataFrame, trading_config: Dict[str, Any], 
-        initial_highest_price: float = 0.0,
-        initial_position: int = 0,
-        initial_avg_entry_price: float = 0.0,
-        initial_position_count: int = 0,
-        initial_last_add_price: float = 0.0
-    ) -> Optional[Dict[str, Any]]:
-        """
-        执行指标代码并提取待触发的信号和价格
-        """
-        try:
-            # 执行指标代码
-            executed_df, exec_env = self._execute_indicator_df(
-                indicator_code, df, trading_config, 
-                initial_highest_price=initial_highest_price,
-                initial_position=initial_position,
-                initial_avg_entry_price=initial_avg_entry_price,
-                initial_position_count=initial_position_count,
-                initial_last_add_price=initial_last_add_price
+        for position in self._get_current_positions(strategy_id, symbol):
+            side = str(position.get("side") or "").strip().lower()
+            entry = float(position.get("entry_price") or 0.0)
+            size = abs(float(position.get("size") or 0.0))
+            if side not in {"long", "short"} or entry <= 0 or size <= 0:
+                continue
+            high = max(float(position.get("highest_price") or 0.0), entry, price)
+            prior_low = float(position.get("lowest_price") or 0.0)
+            low = min(value for value in (prior_low, entry, price) if value > 0)
+            self._update_position(
+                strategy_id=strategy_id,
+                symbol=symbol,
+                side=side,
+                current_price=price,
+                highest_price=high,
+                lowest_price=low,
             )
-            if executed_df is None:
-                return None
-            
-            # 提取最新的 highest_price
-            new_highest_price = exec_env.get('highest_price', 0.0)
-            
-            # 提取最后一根K线的时间
-            last_kline_time = int(df.index[-1].timestamp()) if hasattr(df.index[-1], 'timestamp') else int(time.time())
-            
-            # 提取待触发的信号
-            pending_signals = []
-            
-            # Supported indicator signal formats:
-            # - Preferred (simple): df['buy'], df['sell'] as boolean
-            # - Internal (4-way): df['open_long'], df['close_long'], df['open_short'], df['close_short'] as boolean
-            if all(col in executed_df.columns for col in ['buy', 'sell']) and not all(col in executed_df.columns for col in ['open_long', 'close_long', 'open_short', 'close_short']):
-                # Normalize buy/sell into 4-way columns for execution.
-                td = trading_config.get('trade_direction', trading_config.get('tradeDirection', 'both'))
-                td = str(td or 'both').lower()
-                if td not in ['long', 'short', 'both']:
-                    td = 'both'
-
-                buy = executed_df['buy'].fillna(False).astype(bool)
-                sell = executed_df['sell'].fillna(False).astype(bool)
-
-                executed_df = executed_df.copy()
-                if td == 'long':
-                    executed_df['open_long'] = buy
-                    executed_df['close_long'] = sell
-                    executed_df['open_short'] = False
-                    executed_df['close_short'] = False
-                elif td == 'short':
-                    executed_df['open_long'] = False
-                    executed_df['close_long'] = False
-                    executed_df['open_short'] = sell
-                    executed_df['close_short'] = buy
-                else:
-                    executed_df['open_long'] = buy
-                    executed_df['close_short'] = buy
-                    executed_df['open_short'] = sell
-                    executed_df['close_long'] = sell
-
-            # Check for 4-way columns after normalization
-            if all(col in executed_df.columns for col in ['open_long', 'close_long', 'open_short', 'close_short']):
-                # 优化点3: 防“信号闪烁” (Repainting)
-                signal_mode = trading_config.get('signal_mode', 'confirmed') # 'confirmed' or 'aggressive'
-                exit_signal_mode = trading_config.get('exit_signal_mode', 'aggressive') # 'confirmed' or 'aggressive'
-                
-                entry_check_set = set()
-                exit_check_set = set()
-                
-                if len(executed_df) > 1:
-                    # 始终检查上一根已完成K线
-                    entry_check_set.add(len(executed_df) - 2)
-                    exit_check_set.add(len(executed_df) - 2)
-                
-                if signal_mode == 'aggressive' and len(executed_df) > 0:
-                    entry_check_set.add(len(executed_df) - 1)
-                
-                if exit_signal_mode == 'aggressive' and len(executed_df) > 0:
-                    exit_check_set.add(len(executed_df) - 1)
-                
-                # 统一遍历索引（保持确定性排序）
-                check_indices = sorted(entry_check_set.union(exit_check_set), reverse=True)
-                
-                for idx in check_indices:
-                    # 获取该K线的收盘价（作为默认触发价）
-                    close_price = float(executed_df['close'].iloc[idx])
-                    # 该信号的时间戳
-                    signal_timestamp = int(executed_df.index[idx].timestamp()) if hasattr(executed_df.index[idx], 'timestamp') else last_kline_time
-                    
-                    # 开多信号（仅在 entry_check_set 中检查）
-                    if idx in entry_check_set and executed_df['open_long'].iloc[idx]:
-                        trigger_price = close_price
-                        position_size = 0.08
-                        if 'position_size' in executed_df.columns:
-                            pos_size = executed_df['position_size'].iloc[idx]
-                            if pos_size > 0:
-                                position_size = float(pos_size)
-                        
-                        if not any(s['type'] == 'open_long' and s.get('timestamp') == signal_timestamp for s in pending_signals):
-                            pending_signals.append({
-                                'type': 'open_long',
-                                'trigger_price': trigger_price,
-                                'position_size': position_size,
-                                'timestamp': signal_timestamp
-                            })
-                    
-                    # 平多信号
-                    if idx in exit_check_set and executed_df['close_long'].iloc[idx]:
-                        trigger_price = close_price
-                        if not any(s['type'] == 'close_long' and s.get('timestamp') == signal_timestamp for s in pending_signals):
-                            pending_signals.append({
-                                'type': 'close_long',
-                                'trigger_price': trigger_price,
-                                'position_size': 0,
-                                'timestamp': signal_timestamp
-                            })
-                    
-                    # 开空信号
-                    if idx in entry_check_set and executed_df['open_short'].iloc[idx]:
-                        trigger_price = close_price
-                        position_size = 0.08
-                        if 'position_size' in executed_df.columns:
-                            pos_size = executed_df['position_size'].iloc[idx]
-                            if pos_size > 0:
-                                position_size = float(pos_size)
-                        
-                        if not any(s['type'] == 'open_short' and s.get('timestamp') == signal_timestamp for s in pending_signals):
-                            pending_signals.append({
-                                'type': 'open_short',
-                                'trigger_price': trigger_price,
-                                'position_size': position_size,
-                                'timestamp': signal_timestamp
-                            })
-                    
-                    # 平空信号
-                    if idx in exit_check_set and executed_df['close_short'].iloc[idx]:
-                        trigger_price = close_price
-                        if not any(s['type'] == 'close_short' and s.get('timestamp') == signal_timestamp for s in pending_signals):
-                            pending_signals.append({
-                                'type': 'close_short',
-                                'trigger_price': trigger_price,
-                                'position_size': 0,
-                                'timestamp': signal_timestamp
-                            })
-                            
-                    # 加多信号
-                    if idx in entry_check_set and 'add_long' in executed_df.columns and executed_df['add_long'].iloc[idx]:
-                        trigger_price = close_price
-                        position_size = 0.06
-                        if 'position_size' in executed_df.columns:
-                            pos_size = executed_df['position_size'].iloc[idx]
-                            if pos_size > 0:
-                                position_size = float(pos_size)
-
-                        if not any(s['type'] == 'add_long' and s.get('timestamp') == signal_timestamp for s in pending_signals):
-                            pending_signals.append({
-                                'type': 'add_long',
-                                'trigger_price': trigger_price,
-                                'position_size': position_size,
-                                'timestamp': signal_timestamp
-                            })
-                            
-                    # 加空信号
-                    if idx in entry_check_set and 'add_short' in executed_df.columns and executed_df['add_short'].iloc[idx]:
-                        trigger_price = close_price
-                        position_size = 0.06
-                        if 'position_size' in executed_df.columns:
-                            pos_size = executed_df['position_size'].iloc[idx]
-                            if pos_size > 0:
-                                position_size = float(pos_size)
-
-                        if not any(s['type'] == 'add_short' and s.get('timestamp') == signal_timestamp for s in pending_signals):
-                            pending_signals.append({
-                                'type': 'add_short',
-                                'trigger_price': trigger_price,
-                                'position_size': position_size,
-                                'timestamp': signal_timestamp
-                            })
-
-                    # Reduce / scale-out signals (optional)
-                    # These are used by position management rules (trend/adverse reduce) and should be treated as exits.
-                    if idx in exit_check_set and 'reduce_long' in executed_df.columns and executed_df['reduce_long'].iloc[idx]:
-                        trigger_price = close_price
-                        reduce_pct = 0.1
-                        if 'reduce_size' in executed_df.columns:
-                            try:
-                                reduce_pct = float(executed_df['reduce_size'].iloc[idx] or 0)
-                            except Exception:
-                                reduce_pct = 0.1
-                        elif 'position_size' in executed_df.columns:
-                            try:
-                                reduce_pct = float(executed_df['position_size'].iloc[idx] or 0)
-                            except Exception:
-                                reduce_pct = 0.1
-                        if reduce_pct <= 0:
-                            reduce_pct = 0.1
-                        if not any(s['type'] == 'reduce_long' and s.get('timestamp') == signal_timestamp for s in pending_signals):
-                            pending_signals.append({
-                                'type': 'reduce_long',
-                                'trigger_price': trigger_price,
-                                'position_size': reduce_pct,
-                                'timestamp': signal_timestamp
-                            })
-
-                    if idx in exit_check_set and 'reduce_short' in executed_df.columns and executed_df['reduce_short'].iloc[idx]:
-                        trigger_price = close_price
-                        reduce_pct = 0.1
-                        if 'reduce_size' in executed_df.columns:
-                            try:
-                                reduce_pct = float(executed_df['reduce_size'].iloc[idx] or 0)
-                            except Exception:
-                                reduce_pct = 0.1
-                        elif 'position_size' in executed_df.columns:
-                            try:
-                                reduce_pct = float(executed_df['position_size'].iloc[idx] or 0)
-                            except Exception:
-                                reduce_pct = 0.1
-                        if reduce_pct <= 0:
-                            reduce_pct = 0.1
-                        if not any(s['type'] == 'reduce_short' and s.get('timestamp') == signal_timestamp for s in pending_signals):
-                            pending_signals.append({
-                                'type': 'reduce_short',
-                                'trigger_price': trigger_price,
-                                'position_size': reduce_pct,
-                                'timestamp': signal_timestamp
-                            })
-            
+            favorable = (price - entry) / entry if side == "long" else (entry - price) / entry
+            if take_ratio > 0 and favorable + 1e-12 >= take_ratio:
+                return {
+                    "type": f"close_{side}",
+                    "position_size": size,
+                    "timestamp": candle,
+                    "reason": "server_take_profit",
+                    "trigger_price": price,
+                    "matched_entry_price": entry,
+                }
+            if not trailing_enabled or trailing_ratio <= 0:
+                continue
+            peak_move = (high - entry) / entry if side == "long" else (entry - low) / entry
+            callback = (high - price) / high if side == "long" else (price - low) / low
+            if peak_move + 1e-12 < activation_ratio or callback + 1e-12 < trailing_ratio:
+                continue
+            if not trailing_exit_locks_net_profit(
+                side,
+                entry_price=entry,
+                exit_price=price,
+                fee_rate=fee_rate,
+            ):
+                continue
             return {
-                'pending_signals': pending_signals,
-                'last_kline_time': last_kline_time,
-                'new_highest_price': new_highest_price
+                "type": f"close_{side}",
+                "position_size": size,
+                "timestamp": candle,
+                "reason": "server_trailing_stop",
+                "trigger_price": price,
+                "matched_entry_price": entry,
             }
-            
-        except Exception as e:
-            logger.error(f"Failed to execute indicator and extract prices: {str(e)}")
-            logger.error(traceback.format_exc())
-            return None
-    
-    def _execute_indicator_df(
-        self, indicator_code: str, df: pd.DataFrame, trading_config: Dict[str, Any], 
-        initial_highest_price: float = 0.0,
-        initial_position: int = 0,
-        initial_avg_entry_price: float = 0.0,
-        initial_position_count: int = 0,
-        initial_last_add_price: float = 0.0
-    ) -> tuple[Optional[pd.DataFrame], dict]:
-        """执行指标代码，返回执行后的DataFrame和执行环境"""
+        return None
+
+    @staticmethod
+    def _update_position(
+        *,
+        strategy_id: int,
+        symbol: str,
+        side: str,
+        current_price: float,
+        highest_price: float = 0.0,
+        lowest_price: float = 0.0,
+    ) -> bool:
+        from app.services.live_trading.records import patch_position_markers
+
+        return patch_position_markers(
+            strategy_id=int(strategy_id),
+            symbol=str(symbol),
+            side=str(side),
+            current_price=float(current_price),
+            highest_price=float(highest_price or 0.0),
+            lowest_price=float(lowest_price or 0.0),
+        )
+
+    @staticmethod
+    def _ratio(value: Any, default: float = 0.0) -> float:
         try:
-            # 确保 DataFrame 的所有数值列都是 float64 类型
-            df = df.copy()
-            for col in ['open', 'high', 'low', 'close', 'volume']:
-                if col in df.columns:
-                    if not pd.api.types.is_numeric_dtype(df[col]):
-                        df[col] = pd.to_numeric(df[col], errors='coerce').astype('float64')
-                    else:
-                        df[col] = df[col].astype('float64')
-            
-            # 删除包含 NaN 的行
-            df = df.dropna()
-            
-            if len(df) == 0:
-                logger.warning("DataFrame is empty; cannot execute indicator script")
-                return None, {}
-            
-            # 初始化信号Series
-            signals = pd.Series(0, index=df.index, dtype='float64')
-            
-            # 准备执行环境
-            # Expose the full trading config to indicator scripts so frontend parameters
-            # (scale-in/out, position sizing, risk params) can be used directly.
-            # Also provide a backtest-modal compatible nested config object: cfg.risk/cfg.scale/cfg.position.
-            tc = dict(trading_config or {})
-            cfg = self._build_cfg_from_trading_config(tc)
-            
-            # === 指标参数支持 ===
-            # 从 trading_config 获取用户设置的指标参数
-            user_indicator_params = tc.get('indicator_params', {})
-            # 解析指标代码中声明的参数
-            declared_params = IndicatorParamsParser.parse_params(indicator_code)
-            # 合并参数（用户值优先，否则使用默认值）
-            merged_params = IndicatorParamsParser.merge_params(declared_params, user_indicator_params)
-            
-            # === 指标调用器支持 ===
-            # 获取用户ID和指标ID（用于 call_indicator 权限检查）
-            user_id = tc.get('user_id', 1)
-            indicator_id = tc.get('indicator_id')
-            indicator_caller = IndicatorCaller(user_id, indicator_id)
-            
-            local_vars = {
-                'df': df,
-                'open': df['open'].astype('float64'),
-                'high': df['high'].astype('float64'),
-                'low': df['low'].astype('float64'),
-                'close': df['close'].astype('float64'),
-                'volume': df['volume'].astype('float64'),
-                'signals': signals,
-                'np': np,
-                'pd': pd,
-                'trading_config': tc,
-                'config': tc,  # alias
-                'cfg': cfg,    # normalized nested config
-                'params': merged_params,  # 指标参数 (新增)
-                'call_indicator': indicator_caller.call_indicator,  # 调用其他指标 (新增)
-                'leverage': float(trading_config.get('leverage', 1)),
-                'initial_capital': float(trading_config.get('initial_capital', 1000)),
-                'commission': 0.001,
-                'trade_direction': str(trading_config.get('trade_direction', 'long')),
-                'initial_highest_price': float(initial_highest_price),
-                'initial_position': int(initial_position),
-                'initial_avg_entry_price': float(initial_avg_entry_price),
-                'initial_position_count': int(initial_position_count),
-                'initial_last_add_price': float(initial_last_add_price)
-            }
-            
-            from app.utils.safe_exec import build_safe_builtins, safe_exec_with_validation
+            number = float(value)
+        except (TypeError, ValueError):
+            return float(default)
+        return number / 100.0 if number > 1 else max(0.0, number)
 
-            exec_env = local_vars.copy()
-            exec_env['__builtins__'] = build_safe_builtins()
-
-            # 兼容性修复：pandas 2.0+ 移除了 fillna(method=...) 参数
-            import re
-            compatibility_fixed_code = indicator_code
-            compatibility_fixed_code = re.sub(
-                r'\.fillna\(\s*method\s*=\s*["\']ffill["\']\s*\)',
-                '.ffill()',
-                compatibility_fixed_code
-            )
-            compatibility_fixed_code = re.sub(
-                r'\.fillna\(\s*method\s*=\s*["\']bfill["\']\s*\)',
-                '.bfill()',
-                compatibility_fixed_code
-            )
-
-            exec_result = safe_exec_with_validation(
-                code=compatibility_fixed_code,
-                exec_globals=exec_env,
-                timeout=60,
-            )
-            if not exec_result['success']:
-                raise ValueError(f"Indicator execution failed: {exec_result['error']}")
-            
-            executed_df = exec_env.get('df', df)
-
-            # Validation: if chart signals are provided, df['buy']/df['sell'] must exist for execution normalization.
-            output_obj = exec_env.get('output')
-            has_output_signals = isinstance(output_obj, dict) and isinstance(output_obj.get('signals'), list) and len(output_obj.get('signals')) > 0
-            if has_output_signals and not all(col in executed_df.columns for col in ['buy', 'sell']):
-                raise ValueError(
-                    "Invalid indicator script: output['signals'] is provided, but df['buy'] and df['sell'] are missing. "
-                    "Please set df['buy'] and df['sell'] as boolean columns (len == len(df))."
-                )
-            
-            return executed_df, exec_env
-            
-        except Exception as e:
-            logger.error(f"Failed to execute indicator script: {str(e)}")
-            logger.error(traceback.format_exc())
-            return None, {}
-    
-    def _execute_indicator(self, indicator_code: str, df: pd.DataFrame, trading_config: Dict[str, Any]) -> Optional[Any]:
-        """兼容旧版本"""
-        executed_df, _ = self._execute_indicator_df(indicator_code, df, trading_config)
-        if executed_df is None:
-            return None
-        return 0
-
-    def _get_current_positions(self, strategy_id: int, symbol: str) -> List[Dict[str, Any]]:
-        """获取当前持仓（支持symbol规范化匹配）"""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                query = """
-                    SELECT id, symbol, side, size, entry_price, highest_price, lowest_price
-                    FROM qd_strategy_positions
-                    WHERE strategy_id = %s
-                """
-                cursor.execute(query, (strategy_id,))
-                all_positions = cursor.fetchall()
-                
-                matched_positions = []
-                for pos in all_positions:
-                    # 简化匹配逻辑：只匹配前缀
-                    if pos['symbol'].split(':')[0] == symbol.split(':')[0]:
-                        matched_positions.append(pos)
-                
-                cursor.close()
-                return matched_positions
-        except Exception as e:
-            logger.error(f"Failed to fetch positions: {str(e)}")
-            return []
-
-    def _execute_trading_logic(self, *args, **kwargs):
-        """已废弃"""
-        pass
-    
-    def _execute_signal(
+    def _grid_bot_risk_exits(
         self,
         strategy_id: int,
-        strategy_name: str,
-        exchange: Any,
         symbol: str,
         current_price: float,
-        signal_type: str,
-        position_size: float,
-        current_positions: List[Dict[str, Any]],
-        trade_direction: str,
-        leverage: int,
-        initial_capital: float,
-        market_type: str = 'swap',
-        market_category: str = 'Crypto',
-        margin_mode: str = 'cross',
-        stop_loss_price: float = None,
-        take_profit_price: float = None,
-        signal_reason: str = "",
-        trailing_stop_price: float = None,
-        execution_mode: str = 'signal',
-        notification_config: Optional[Dict[str, Any]] = None,
-        trading_config: Optional[Dict[str, Any]] = None,
-        ai_model_config: Optional[Dict[str, Any]] = None,
-        signal_ts: int = 0,
-    ):
-        """执行具体的交易信号"""
-        try:
-            # Hard state-machine guard (double safety in addition to loop-level filtering).
-            state = self._position_state(current_positions)
-            if not self._is_signal_allowed(state, signal_type):
-                append_strategy_log(strategy_id, "info", f"Signal filtered by state machine: {signal_type} (state={state})")
-                return False
+        trading_config: Dict[str, Any],
+        timeframe_seconds: int,
+        initial_capital: Optional[float] = None,
+        risk_state: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        config = trading_config if isinstance(trading_config, dict) else {}
+        if str(config.get("bot_type") or "").strip().lower() not in {"grid", "dca"}:
+            return []
+        positions = self._get_current_positions(strategy_id, symbol)
+        long_open = any(
+            str(row.get("side") or "").lower() == "long" and float(row.get("size") or 0) > 0
+            for row in positions
+        )
+        short_open = any(
+            str(row.get("side") or "").lower() == "short" and float(row.get("size") or 0) > 0
+            for row in positions
+        )
+        if not long_open and not short_open:
+            return []
+        candle = int(time.time() // max(1, int(timeframe_seconds or 60))) * max(
+            1, int(timeframe_seconds or 60)
+        )
 
-            # 1. 检查交易方向限制
-            if market_type == 'spot' and 'short' in signal_type:
-                 append_strategy_log(strategy_id, "info", f"Signal rejected: spot market does not support {signal_type}")
-                 return False
+        def close_all(reason: str, **extra: Any) -> List[Dict[str, Any]]:
+            result: List[Dict[str, Any]] = []
+            if long_open:
+                result.append({"type": "close_long", "position_size": 0, "timestamp": candle, "reason": reason, **extra})
+            if short_open:
+                result.append({"type": "close_short", "position_size": 0, "timestamp": candle, "reason": reason, **extra})
+            return result
 
-            sig = (signal_type or "").strip().lower()
-
-            # 1.1 开仓 AI 过滤（仅 open_*）
-            if sig in ("open_long", "open_short") and self._is_entry_ai_filter_enabled(ai_model_config=ai_model_config, trading_config=trading_config):
-                ok_ai, ai_info = self._entry_ai_filter_allows(
-                    strategy_id=strategy_id,
-                    symbol=symbol,
-                    signal_type=sig,
-                    ai_model_config=ai_model_config,
-                    trading_config=trading_config,
-                )
-                if not ok_ai:
-                    # Best-effort persist a browser notification so UI can show "HOLD due to AI filter".
-                    reason = (ai_info or {}).get("reason") or "ai_filter_rejected"
-                    ai_decision = (ai_info or {}).get("ai_decision") or ""
-                    title = f"AI过滤拦截开仓 | {symbol}"
-                    msg = f"策略信号={sig}，AI决策={ai_decision or 'UNKNOWN'}，原因={reason}；已HOLD（不下单）"
-                    self._persist_browser_notification(
-                        strategy_id=strategy_id,
-                        symbol=symbol,
-                        signal_type="ai_filter_hold",
-                        title=title,
-                        message=msg,
-                        payload={
-                            "event": "qd.ai_filter",
-                            "strategy_id": int(strategy_id),
-                            "strategy_name": str(strategy_name or ""),
-                            "symbol": str(symbol or ""),
-                            "signal_type": str(sig),
-                            "ai_decision": str(ai_decision),
-                            "reason": str(reason),
-                            "signal_ts": int(signal_ts or 0),
-                        },
-                    )
-                    logger.info(
-                        f"AI entry filter rejected: strategy_id={strategy_id} symbol={symbol} signal={sig} ai={ai_decision} reason={reason}"
-                    )
-                    append_strategy_log(
-                        strategy_id, "info",
-                        f"AI filter blocked entry: {sig} {symbol}, decision={ai_decision}, reason={reason}",
-                    )
-                    return False
-
-            # 1.2 Max position limit (risk control)
-            if sig in ("open_long", "open_short", "add_long", "add_short"):
-                max_pos = float((trading_config or {}).get('max_position') or 0)
-                if max_pos > 0:
-                    cur_pos_value = self._current_position_value(current_positions, current_price)
-                    if cur_pos_value >= max_pos:
-                        append_strategy_log(
-                            strategy_id, "info",
-                            f"Risk: max_position reached ({cur_pos_value:.2f} >= {max_pos:.2f}), blocking {sig}",
-                        )
-                        return False
-
-            # 1.3 Max daily loss limit (risk control)
-            if sig in ("open_long", "open_short", "add_long", "add_short"):
-                max_daily = float((trading_config or {}).get('max_daily_loss') or 0)
-                if max_daily > 0:
-                    daily_pnl = self._get_daily_pnl(strategy_id)
-                    if daily_pnl < 0 and abs(daily_pnl) >= max_daily:
-                        append_strategy_log(
-                            strategy_id, "info",
-                            f"Risk: max_daily_loss reached (loss={abs(daily_pnl):.2f} >= {max_daily:.2f}), blocking {sig}",
-                        )
-                        return False
-
-            # 2. 计算下单数量
-            available_capital = self._get_available_capital(
+        params = config.get("bot_params") if isinstance(config.get("bot_params"), dict) else {}
+        upper = float(params.get("upperPrice") or params.get("upper_price") or 0)
+        lower = float(params.get("lowerPrice") or params.get("lower_price") or 0)
+        buffer_ratio = self._ratio(config.get("grid_oob_buffer_pct"), 0.05)
+        if upper > lower > 0 and current_price > 0 and buffer_ratio > 0:
+            if current_price >= upper * (1 + buffer_ratio):
+                return close_all("grid_out_of_bounds_up", oob_threshold=upper * (1 + buffer_ratio))
+            if current_price <= lower * (1 - buffer_ratio):
+                return close_all("grid_out_of_bounds_down", oob_threshold=lower * (1 - buffer_ratio))
+        capital = float(initial_capital or config.get("initial_capital") or 0)
+        executor_config = (
+            config.get("executor_config")
+            if isinstance(config.get("executor_config"), dict)
+            else {}
+        )
+        stop_ratio = self._ratio(
+            config.get("equity_stop_loss_pct", executor_config.get("equity_stop_loss_pct", config.get("stop_loss_pct"))),
+            0,
+        )
+        take_ratio = self._ratio(
+            config.get("equity_take_profit_pct", executor_config.get("equity_take_profit_pct", config.get("take_profit_pct"))),
+            0,
+        )
+        trailing_enabled = bool(
+            config.get(
+                "equity_trailing_enabled",
+                executor_config.get("equity_trailing_enabled", False),
+            )
+        )
+        trailing_activation = self._ratio(
+            config.get(
+                "equity_trailing_activation_pct",
+                executor_config.get("equity_trailing_activation_pct"),
+            ),
+            0,
+        )
+        trailing_callback = self._ratio(
+            config.get(
+                "equity_trailing_callback_pct",
+                executor_config.get("equity_trailing_callback_pct"),
+            ),
+            0,
+        )
+        if capital > 0 and (stop_ratio > 0 or take_ratio > 0 or trailing_enabled):
+            equity = self._calculate_current_equity(
                 strategy_id,
-                initial_capital,
-                current_positions=current_positions,
+                capital,
+                current_positions=positions,
                 current_price=current_price,
                 symbol=symbol,
             )
-            
-            amount = 0.0
-
-            bot_type = (trading_config or {}).get('bot_type', '')
-            is_bot_script = bool(bot_type)
-
-            # Frontend position sizing alignment:
-            # - non-bot open_* uses entry_pct from trading_config if provided
-            # - bot scripts pass their own amount/ratio from ctx.buy()/ctx.sell()
-            if (not is_bot_script) and sig in ("open_long", "open_short") and isinstance(trading_config, dict):
-                ep = trading_config.get("entry_pct")
-                if ep is not None:
-                    position_size = self._to_ratio(ep, default=position_size if position_size is not None else 0.0)
-
-            # Open / add sizing
-            if ('open' in sig or 'add' in sig):
-                 if position_size is None or float(position_size) <= 0:
-                     position_size = 0.05
-
-                 if is_bot_script and float(position_size) > 1.0:
-                     # Bot scripts pass amount as absolute USDT notional, not ratio.
-                     usdt_notional = float(position_size)
-                     if market_type == 'spot':
-                         amount = usdt_notional / current_price
-                     else:
-                         amount = (usdt_notional * leverage) / current_price
-                 else:
-                     position_ratio = self._to_ratio(position_size, default=0.05)
-                     if market_type == 'spot':
-                         amount = available_capital * position_ratio / current_price
-                     else:
-                         amount = (available_capital * position_ratio * leverage) / current_price
-
-            # Reduce sizing: position_size is treated as a reduce ratio (close X% of current position).
-            if sig in ("reduce_long", "reduce_short"):
-                pos_side = "long" if "long" in sig else "short"
-                pos = next((p for p in current_positions if (p.get('side') or '').strip().lower() == pos_side), None)
-                if not pos:
-                    return False
-                cur_size = float(pos.get("size") or 0.0)
-                if cur_size <= 0:
-                    return False
-                reduce_ratio = self._to_ratio(position_size, default=0.1)
-                reduce_amount = cur_size * reduce_ratio
-                # If reduce is effectively full, treat as close_*.
-                if reduce_amount >= cur_size * 0.999:
-                    sig = "close_long" if pos_side == "long" else "close_short"
-                    signal_type = sig
-                    amount = cur_size
-                else:
-                    amount = reduce_amount
-            
-            # 3. 检查反向持仓（单向持仓逻辑）
-            # ... (简化处理，假设无反向或由用户处理) ...
-
-            # 4. Execute order enqueue (PendingOrderWorker will dispatch notifications in signal mode)
-            if 'close' in sig:
-                pos_side = 'long' if 'long' in sig else 'short'
-                pos = next((p for p in current_positions if (p.get('side') or '').strip().lower() == pos_side), None)
-                if not pos:
-                    return False
-                full_size = float(pos.get('size') or 0.0)
-                if full_size <= 0:
-                    return False
-
-                if is_bot_script and position_size is not None and float(position_size) > 1.0 and current_price > 0:
-                    usdt_notional = float(position_size)
-                    close_qty = (usdt_notional * leverage) / current_price if market_type != 'spot' else usdt_notional / current_price
-                    if close_qty < full_size * 0.99:
-                        amount = close_qty
-                        sig = f"reduce_{pos_side}"
-                        signal_type = sig
-                    else:
-                        amount = full_size
-                else:
-                    amount = full_size
-
-            if amount <= 0 and ('open' in signal_type or 'add' in signal_type):
-                return False
-            
-            bot_order_mode = (trading_config or {}).get('order_mode') or None
-            order_result = self._execute_exchange_order(
-                exchange=exchange,
-                strategy_id=strategy_id,
-                symbol=symbol,
-                signal_type=signal_type,
-                amount=amount,
-                ref_price=float(current_price or 0.0),
-                market_type=market_type,
-                market_category=market_category,
-                leverage=leverage,
-                execution_mode=execution_mode,
-                notification_config=notification_config,
-                stop_loss_price=stop_loss_price,
-                take_profit_price=take_profit_price,
-                signal_reason=signal_reason,
-                trailing_stop_price=trailing_stop_price,
-                signal_ts=int(signal_ts or 0),
-                order_mode=bot_order_mode,
-            )
-            
-            if order_result and order_result.get('success'):
-                # For live execution, the order is only enqueued here.
-                # The actual fill/trade/position updates are performed by PendingOrderWorker.
-                if str(execution_mode or "").strip().lower() == "live":
-                    return True
-
-                # 更新数据库状态 (signal mode / local simulation)
-                # Prefer real exchange fee-rate; fall back to user-configured rate
-                _exchange_fee = self._exchange_fee_cache.get(strategy_id)
-                if _exchange_fee and _exchange_fee.get('taker', 0) > 0:
-                    _comm_rate = _exchange_fee['taker']
-                else:
-                    _comm_rate = float((trading_config or {}).get('commission', 0) or 0) / 100.0
-                    if _comm_rate <= 0:
-                        _comm_rate = 0.001
-                _est_commission = round(float(current_price or 0) * float(amount or 0) * _comm_rate, 8)
-
-                if 'open' in sig or 'add' in sig:
-                    self._record_trade(
-                        strategy_id=strategy_id, symbol=symbol, type=signal_type,
-                        price=current_price, amount=amount, value=amount*current_price,
-                        commission=_est_commission
-                    )
-                    side = 'short' if 'short' in signal_type else 'long'
-                    
-                    old_pos = next((p for p in current_positions if p['side'] == side), None)
-                    new_size = amount
-                    new_entry = current_price
-                    if old_pos:
-                        old_size = float(old_pos['size'])
-                        old_entry = float(old_pos['entry_price'])
-                        new_size += old_size
-                        new_entry = ((old_size * old_entry) + (amount * current_price)) / new_size
-
-                    self._update_position(
-                        strategy_id=strategy_id, symbol=symbol, side=side,
-                        size=new_size, entry_price=new_entry, current_price=current_price
-                    )
-                    append_strategy_log(
-                        strategy_id, "trade",
-                        f"Open position: {signal_type} {symbol} amount={amount:.6f} @ {current_price:.6f}, fee={_est_commission:.6f}",
-                    )
-                elif sig.startswith("reduce_"):
-                    # Partial scale-out: reduce position size, keep entry price unchanged.
-                    # 信号模式下计算部分平仓盈亏
-                    side = 'short' if 'short' in signal_type else 'long'
-                    old_pos = next((p for p in current_positions if p.get('side') == side), None)
-                    if not old_pos:
-                        return True
-                    old_size = float(old_pos.get('size') or 0.0)
-                    old_entry = float(old_pos.get('entry_price') or 0.0)
-                    
-                    reduce_profit = None
-                    if old_entry > 0 and amount > 0:
-                        if side == 'long':
-                            reduce_profit = (current_price - old_entry) * amount
-                        else:
-                            reduce_profit = (old_entry - current_price) * amount
-                        reduce_profit = round(reduce_profit - _est_commission, 8)
-
-                    self._record_trade(
-                        strategy_id=strategy_id, symbol=symbol, type=signal_type,
-                        price=current_price, amount=amount, value=amount*current_price,
-                        profit=reduce_profit, commission=_est_commission
-                    )
-                    
-                    new_size = max(0.0, old_size - float(amount or 0.0))
-                    if new_size <= old_size * 0.001:
-                        self._close_position(strategy_id, symbol, side)
-                    else:
-                        self._update_position(
-                            strategy_id=strategy_id, symbol=symbol, side=side,
-                            size=new_size, entry_price=old_entry, current_price=current_price
-                        )
-                    _pstr = f", profit={reduce_profit:.4f}" if reduce_profit is not None else ""
-                    append_strategy_log(
-                        strategy_id, "trade",
-                        f"Reduce position: {signal_type} {symbol} amount={amount:.6f} @ {current_price:.6f}, fee={_est_commission:.6f}{_pstr}",
-                    )
-                elif 'close' in sig:
-                    # 信号模式下计算平仓盈亏
-                    side = 'short' if 'short' in signal_type else 'long'
-                    old_pos = next((p for p in current_positions if p.get('side') == side), None)
-                    
-                    close_profit = None
-                    if old_pos:
-                        entry_price = float(old_pos.get('entry_price') or 0)
-                        if entry_price > 0 and amount > 0:
-                            if side == 'long':
-                                close_profit = (current_price - entry_price) * amount
-                            else:
-                                close_profit = (entry_price - current_price) * amount
-                            close_profit = round(close_profit - _est_commission, 8)
-
-                    self._record_trade(
-                        strategy_id=strategy_id, symbol=symbol, type=signal_type,
-                        price=current_price, amount=amount, value=amount*current_price,
-                        profit=close_profit, commission=_est_commission
-                    )
-                    self._close_position(strategy_id, symbol, side)
-                    _pstr = f", profit={close_profit:.4f}" if close_profit is not None else ""
-                    append_strategy_log(
-                        strategy_id, "trade",
-                        f"Close position: {signal_type} {symbol} amount={amount:.6f} @ {current_price:.6f}, fee={_est_commission:.6f}{_pstr}",
-                    )
-
-                return True
-
-            _err = (order_result or {}).get("error", "unknown")
-            append_strategy_log(strategy_id, "error", f"Order enqueue failed: {signal_type} {symbol}, error={_err}")
-            return False
-            
-        except Exception as e:
-            logger.error(f"Failed to execute signal: {e}")
-            append_strategy_log(strategy_id, "error", f"Signal execution exception: {signal_type} {symbol}, {e}")
-            return False
-
-    def _is_entry_ai_filter_enabled(self, *, ai_model_config: Optional[Dict[str, Any]], trading_config: Optional[Dict[str, Any]]) -> bool:
-        """Detect whether the strategy enabled 'AI filter on entry (open positions only)'."""
-        amc = ai_model_config if isinstance(ai_model_config, dict) else {}
-        tc = trading_config if isinstance(trading_config, dict) else {}
-
-        # Accept multiple key names for forward/backward compatibility.
-        candidates = [
-            amc.get("entry_ai_filter_enabled"),
-            amc.get("entryAiFilterEnabled"),
-            amc.get("ai_filter_enabled"),
-            amc.get("aiFilterEnabled"),
-            amc.get("enable_ai_filter"),
-            amc.get("enableAiFilter"),
-            tc.get("entry_ai_filter_enabled"),
-            tc.get("ai_filter_enabled"),
-            tc.get("enable_ai_filter"),
-            tc.get("enableAiFilter"),
-        ]
-        for v in candidates:
-            if v is None:
-                continue
-            if isinstance(v, bool):
-                return bool(v)
-            s = str(v).strip().lower()
-            if s in ("1", "true", "yes", "y", "on", "enabled"):
-                return True
-            if s in ("0", "false", "no", "n", "off", "disabled"):
-                return False
-        return False
-
-    def _entry_ai_filter_allows(
-        self,
-        *,
-        strategy_id: int,
-        symbol: str,
-        signal_type: str,
-        ai_model_config: Optional[Dict[str, Any]],
-        trading_config: Optional[Dict[str, Any]],
-    ) -> Tuple[bool, Dict[str, Any]]:
-        """
-        Run internal AI analysis and decide whether an entry signal is allowed.
-
-        Returns:
-          (allowed, info)
-          - allowed: True -> proceed; False -> hold (reject open)
-          - info: {ai_decision, reason, analysis_error?}
-        """
-        amc = ai_model_config if isinstance(ai_model_config, dict) else {}
-        tc = trading_config if isinstance(trading_config, dict) else {}
-
-        # Market for AnalysisService. Live trading executor is Crypto-focused.
-        market = str(amc.get("market") or amc.get("analysis_market") or "Crypto").strip() or "Crypto"
-
-        # Optional model override (OpenRouter model id)
-        model = amc.get("model") or amc.get("openrouter_model") or amc.get("openrouterModel") or None
-        model = str(model).strip() if model else None
-
-        # Prefer zh-CN for local UI; can be overridden.
-        language = amc.get("language") or amc.get("lang") or tc.get("language") or "zh-CN"
-        language = str(language or "zh-CN")
-
-        # ── Billing: AI filter uses the same cost as ai_analysis ──
-        try:
-            from app.services.billing_service import get_billing_service
-            billing = get_billing_service()
-            if billing.is_billing_enabled():
-                user_id = 1
-                try:
-                    with get_db_connection() as db:
-                        cur = db.cursor()
-                        cur.execute("SELECT user_id FROM qd_strategies_trading WHERE id = ?", (strategy_id,))
-                        row = cur.fetchone()
-                        cur.close()
-                    user_id = int((row or {}).get('user_id') or 1)
-                except Exception:
-                    pass
-                ok, msg = billing.check_and_consume(
-                    user_id=user_id,
-                    feature='ai_analysis',
-                    reference_id=f"ai_filter_{strategy_id}_{symbol}"
+            change = (equity - capital) / capital
+            state = risk_state if isinstance(risk_state, dict) else {}
+            peak_return = max(float(state.get("peak_return") or 0.0), change)
+            state["peak_return"] = peak_return
+            if trailing_enabled and change >= trailing_activation:
+                state["trailing_armed"] = True
+            if stop_ratio > 0 and change <= -stop_ratio:
+                return close_all("grid_equity_stop_loss", equity=equity, equity_pct=change)
+            if take_ratio > 0 and change >= take_ratio:
+                return close_all("grid_equity_take_profit", equity=equity, equity_pct=change)
+            if (
+                trailing_enabled
+                and bool(state.get("trailing_armed"))
+                and trailing_callback > 0
+                and peak_return - change >= trailing_callback
+            ):
+                return close_all(
+                    "grid_equity_trailing_stop",
+                    equity=equity,
+                    equity_pct=change,
+                    equity_peak_pct=peak_return,
                 )
-                if not ok:
-                    logger.warning(f"AI filter billing failed for strategy {strategy_id}: {msg}")
-                    return False, {"ai_decision": "", "reason": f"billing_failed:{msg}"}
-        except Exception as e:
-            logger.warning(f"AI filter billing check error: {e}")
-
-        try:
-            from app.services.fast_analysis import get_fast_analysis_service
-
-            service = get_fast_analysis_service()
-            result = service.analyze(market, symbol, language, model=model)
-
-            if isinstance(result, dict) and result.get("error"):
-                return False, {"ai_decision": "", "reason": "analysis_error", "analysis_error": str(result.get("error") or "")}
-
-            # FastAnalysisService 直接返回 decision 字段
-            ai_dec = str(result.get("decision", "")).strip().upper()
-            if not ai_dec or ai_dec not in ("BUY", "SELL", "HOLD"):
-                return False, {"ai_decision": ai_dec, "reason": "missing_ai_decision"}
-
-            expected = "BUY" if signal_type == "open_long" else "SELL"
-            confidence = result.get("confidence", 50)
-            summary = result.get("summary", "")
-            
-            if ai_dec == expected:
-                return True, {"ai_decision": ai_dec, "reason": "match", "confidence": confidence, "summary": summary}
-            if ai_dec == "HOLD":
-                return False, {"ai_decision": ai_dec, "reason": "ai_hold", "confidence": confidence, "summary": summary}
-            return False, {"ai_decision": ai_dec, "reason": "direction_mismatch", "confidence": confidence, "summary": summary}
-        except Exception as e:
-            return False, {"ai_decision": "", "reason": "analysis_exception", "analysis_error": str(e)}
-
-    def _extract_ai_trade_decision(self, analysis_result: Any) -> str:
-        """
-        Normalize AI analysis output into one of: BUY / SELL / HOLD / "".
-        We primarily look at final_decision.decision, with fallbacks.
-        """
-        if not isinstance(analysis_result, dict):
-            return ""
-
-        def _pick(*paths: str) -> str:
-            for p in paths:
-                cur: Any = analysis_result
-                ok = True
-                for k in p.split("."):
-                    if not isinstance(cur, dict):
-                        ok = False
-                        break
-                    cur = cur.get(k)
-                if ok and cur is not None:
-                    s = str(cur).strip()
-                    if s:
-                        return s
-            return ""
-
-        raw = _pick("final_decision.decision", "trader_decision.decision", "decision", "final.decision")
-        s = raw.strip().upper()
-        if not s:
-            return ""
-
-        # Common variants / synonyms
-        if "BUY" in s or s == "LONG" or "LONG" in s:
-            return "BUY"
-        if "SELL" in s or s == "SHORT" or "SHORT" in s:
-            return "SELL"
-        if "HOLD" in s or "WAIT" in s or "NEUTRAL" in s:
-            return "HOLD"
-        return s if s in ("BUY", "SELL", "HOLD") else ""
-
-    def _persist_browser_notification(
-        self,
-        *,
-        strategy_id: int,
-        symbol: str,
-        signal_type: str,
-        title: str,
-        message: str,
-        payload: Optional[Dict[str, Any]] = None,
-        user_id: int = None,
-    ) -> None:
-        """Best-effort persist notification row for the frontend '通知' panel (browser channel)."""
-        try:
-            now = int(time.time())
-            # Get user_id from strategy if not provided
-            if user_id is None:
-                try:
-                    with get_db_connection() as db:
-                        cur = db.cursor()
-                        cur.execute("SELECT user_id FROM qd_strategies_trading WHERE id = ?", (strategy_id,))
-                        row = cur.fetchone()
-                        cur.close()
-                    user_id = int((row or {}).get('user_id') or 1)
-                except Exception:
-                    user_id = 1
-            with get_db_connection() as db:
-                cur = db.cursor()
-                cur.execute(
-                    """
-                    INSERT INTO qd_strategy_notifications
-                    (user_id, strategy_id, symbol, signal_type, channels, title, message, payload_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())
-                    """,
-                    (
-                        int(user_id),
-                        int(strategy_id),
-                        str(symbol or ""),
-                        str(signal_type or ""),
-                        "browser",
-                        str(title or ""),
-                        str(message or ""),
-                        json.dumps(payload or {}, ensure_ascii=False),
-                    ),
-                )
-                db.commit()
-                cur.close()
-        except Exception as e:
-            logger.warning(f"persist_browser_notification failed: {e}")
-
-    def _execute_exchange_order(
-        self,
-        exchange: Any,
-        strategy_id: int,
-        symbol: str,
-        signal_type: str,
-        amount: float,
-        ref_price: Optional[float] = None,
-        market_type: str = 'swap',
-        market_category: str = 'Crypto',
-        leverage: float = 1.0,
-        margin_mode: str = 'cross',
-        stop_loss_price: float = None,
-        take_profit_price: float = None,
-        signal_reason: str = "",
-        trailing_stop_price: float = None,
-        # Order execution params (order_mode, maker_wait_sec, maker_offset_bps) are now
-        # configured via environment variables: ORDER_MODE, MAKER_WAIT_SEC, MAKER_OFFSET_BPS
-        # These parameters are kept for backward compatibility but will be ignored.
-        order_mode: str = None,
-        maker_wait_sec: float = None,
-        maker_retries: int = 3,
-        close_fallback_to_market: bool = True,
-        open_fallback_to_market: bool = True,
-        execution_mode: str = 'signal',
-        notification_config: Optional[Dict[str, Any]] = None,
-        signal_ts: int = 0,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        将信号转为 pending_orders 队列记录（本方法不直连交易所、不使用 ccxt）。
-
-        PendingOrderWorker 轮询执行：
-        - execution_mode='signal'：仅通知/模拟路径。
-        - execution_mode='live'：通过 live_trading 包内的各交易所 REST 客户端下单（非 ccxt）。
-
-        行情/K 线不在此处拉取；order_mode 等由环境变量配置。
-        """
-        try:
-            # Reference price at enqueue time: use current tick price if provided to avoid extra fetch.
-            if ref_price is None:
-                ref_price = self._fetch_current_price(None, symbol, market_category=market_category) or 0.0
-            ref_price = float(ref_price or 0.0)
-
-            extra_payload = {
-                "ref_price": float(ref_price or 0.0),
-                "signal_ts": int(signal_ts or 0),
-                "stop_loss_price": float(stop_loss_price or 0.0) if stop_loss_price is not None else 0.0,
-                "take_profit_price": float(take_profit_price or 0.0) if take_profit_price is not None else 0.0,
-                "trailing_stop_price": float(trailing_stop_price or 0.0) if trailing_stop_price is not None else 0.0,
-                "reason": str(signal_reason or "").strip(),
-                "margin_mode": str(margin_mode or "cross"),
-                "maker_retries": int(maker_retries or 0),
-                "close_fallback_to_market": bool(close_fallback_to_market),
-                "open_fallback_to_market": bool(open_fallback_to_market),
-            }
-            if order_mode:
-                extra_payload["order_mode"] = order_mode
-            pending_id = self._enqueue_pending_order(
-                strategy_id=strategy_id,
-                symbol=symbol,
-                signal_type=signal_type,
-                amount=float(amount or 0.0),
-                price=float(ref_price or 0.0),
-                signal_ts=int(signal_ts or 0),
-                market_type=market_type,
-                leverage=float(leverage or 1.0),
-                execution_mode=execution_mode,
-                notification_config=notification_config,
-                extra_payload=extra_payload,
-            )
-
-            pending_flag = str(execution_mode or "").strip().lower() == "live"
-
-            # Local "signal provider mode": we keep the local state machine moving forward.
-            return {
-                'success': True,
-                'pending': bool(pending_flag),
-                'order_id': f"pending_{pending_id or int(time.time()*1000)}",
-                'filled_amount': 0 if pending_flag else amount,
-                'filled_base_amount': 0 if pending_flag else amount,
-                'filled_price': 0 if pending_flag else ref_price,
-                'total_cost': 0 if pending_flag else (float(amount or 0.0) * float(ref_price or 0.0) if ref_price else 0),
-                'fee': 0,
-                'message': 'Order enqueued to pending_orders'
-            }
-        except Exception as e:
-             logger.error(f"Signal execution failed: {e}")
-             return {'success': False, 'error': str(e)}
-
-    def _enqueue_pending_order(
-        self,
-        strategy_id: int,
-        symbol: str,
-        signal_type: str,
-        amount: float,
-        price: float,
-        signal_ts: int,
-        market_type: str,
-        leverage: float,
-        execution_mode: str,
-        notification_config: Optional[Dict[str, Any]] = None,
-        extra_payload: Optional[Dict[str, Any]] = None,
-    ) -> Optional[int]:
-        """Insert a pending order record and return its id."""
-        try:
-            now = int(time.time())
-            # Local deployment supports both "signal" and "live" (live is executed by PendingOrderWorker).
-            mode = (execution_mode or "signal").strip().lower()
-            if mode not in ("signal", "live"):
-                mode = "signal"
-
-            payload: Dict[str, Any] = {
-                "strategy_id": int(strategy_id),
-                "symbol": symbol,
-                "signal_type": signal_type,
-                "market_type": market_type,
-                "amount": float(amount or 0.0),
-                "price": float(price or 0.0),
-                "leverage": float(leverage or 1.0),
-                "execution_mode": mode,
-                "notification_config": notification_config or {},
-                "signal_ts": int(signal_ts or 0),
-            }
-            if extra_payload and isinstance(extra_payload, dict):
-                payload.update(extra_payload)
-
-            with get_db_connection() as db:
-                cur = db.cursor()
-
-                # Extra dedup/cooldown guard (DB-based, more rigorous than local position state):
-                # The indicator recompute runs on a fixed tick cadence, and some strategies may keep emitting the same
-                # entry/exit signal across multiple ticks/candles (especially when orders fail).
-                # We prevent spamming the queue by skipping if a very recent identical order already exists.
-                #
-                # Rules:
-                # - If signal_ts is provided (>0), treat (strategy_id, symbol, signal_type, signal_ts) as the canonical
-                #   "same candle" key: if any record already exists, do NOT enqueue again.
-                # - Otherwise, fall back to the older (strategy_id, symbol, signal_type) cooldown guard.
-                cooldown_sec = 30  # keep small; worker already retries the claimed order via attempts/max_attempts
-                try:
-                    stsig = int(signal_ts or 0)
-                    # Strict "same candle" de-dup applies to open and close signals.
-                    # Rationale: 
-                    # - open_* signals should only trigger once per candle (prevents repeated entries)
-                    # - close_* signals should only trigger once per candle (prevents repeated close attempts)
-                    # - add_*/reduce_* signals may legitimately trigger multiple times within same candle
-                    #   as price evolves for DCA/scaling strategies
-                    sig_norm = str(signal_type or "").strip().lower()
-                    strict_candle_dedup = stsig > 0 and sig_norm in ("open_long", "open_short", "close_long", "close_short")
-
-                    if strict_candle_dedup:
-                        cur.execute(
-                            """
-                            SELECT id, status, created_at
-                            FROM pending_orders
-                            WHERE strategy_id = %s
-                              AND symbol = %s
-                              AND signal_type = %s
-                              AND signal_ts = %s
-                            ORDER BY id DESC
-                            LIMIT 1
-                            """,
-                            (int(strategy_id), str(symbol), str(signal_type), int(stsig)),
-                        )
-                    else:
-                        cur.execute(
-                            """
-                            SELECT id, status, created_at
-                            FROM pending_orders
-                            WHERE strategy_id = %s
-                              AND symbol = %s
-                              AND signal_type = %s
-                            ORDER BY id DESC
-                            LIMIT 1
-                            """,
-                            (int(strategy_id), str(symbol), str(signal_type)),
-                        )
-                    last = cur.fetchone() or {}
-                    last_id = int(last.get("id") or 0)
-                    last_status = str(last.get("status") or "").strip().lower()
-                    last_created = int(last.get("created_at") or 0)
-                    if last_id > 0:
-                        if strict_candle_dedup:
-                            logger.info(
-                                f"enqueue_pending_order skipped (same candle): existing id={last_id} "
-                                f"strategy_id={strategy_id} symbol={symbol} signal={signal_type} signal_ts={stsig} status={last_status}"
-                            )
-                            cur.close()
-                            return None
-                        if last_status in ("pending", "processing"):
-                            logger.info(
-                                f"enqueue_pending_order skipped: existing_inflight id={last_id} "
-                                f"strategy_id={strategy_id} symbol={symbol} signal={signal_type} status={last_status}"
-                            )
-                            cur.close()
-                            return None
-                        if last_created > 0 and (now - last_created) < cooldown_sec:
-                            logger.info(
-                                f"enqueue_pending_order cooldown: last_id={last_id} last_status={last_status} "
-                                f"age_sec={now - last_created} (<{cooldown_sec}) "
-                                f"strategy_id={strategy_id} symbol={symbol} signal={signal_type}"
-                            )
-                            cur.close()
-                            return None
-                except Exception:
-                    # Best-effort only; do not block enqueue on dedup query errors.
-                    pass
-
-                # Get user_id from strategy
-                user_id = 1
-                try:
-                    cur.execute("SELECT user_id FROM qd_strategies_trading WHERE id = %s", (strategy_id,))
-                    row = cur.fetchone()
-                    user_id = int((row or {}).get('user_id') or 1)
-                except Exception:
-                    pass
-
-                cur.execute(
-                    """
-                    INSERT INTO pending_orders
-                    (user_id, strategy_id, symbol, signal_type, signal_ts, market_type, order_type, amount, price,
-                     execution_mode, status, priority, attempts, max_attempts, last_error, payload_json,
-                     created_at, updated_at, processed_at, sent_at)
-                    VALUES
-                    (%s, %s, %s, %s, %s, %s, %s, %s, %s,
-                     %s, %s, %s, %s, %s, %s, %s,
-                     NOW(), NOW(), NULL, NULL)
-                    """,
-                    (
-                        int(user_id),
-                        int(strategy_id),
-                        symbol,
-                        signal_type,
-                        int(signal_ts or 0),
-                        market_type or 'swap',
-                        'market',
-                        float(amount or 0.0),
-                        float(price or 0.0),
-                        mode,
-                        'pending',
-                        0,
-                        0,
-                        10,
-                        '',
-                        json.dumps(payload, ensure_ascii=False),
-                    ),
-                )
-                pending_id = cur.lastrowid
-                db.commit()
-                cur.close()
-            return int(pending_id) if pending_id is not None else None
-        except Exception as e:
-            logger.error(f"enqueue_pending_order failed: {e}")
-            return None
-
-    def _place_stop_loss_order(self, *args, **kwargs):
-        pass
-
-    @staticmethod
-    def _signal_reason_log_suffix(signal: Optional[Dict[str, Any]]) -> str:
-        info = signal if isinstance(signal, dict) else {}
-        reason = str(info.get("reason") or "").strip()
-        if not reason:
-            return ""
-
-        parts = [f"reason={reason}"]
-        for key, label in (
-            ("stop_loss_price", "sl"),
-            ("take_profit_price", "tp"),
-            ("trailing_stop_price", "trail"),
-        ):
-            value = info.get(key)
-            if value is None:
-                continue
-            try:
-                fv = float(value)
-            except Exception:
-                continue
-            if fv > 0:
-                parts.append(f"{label}={fv:.6f}")
-        return f", {', '.join(parts)}"
-
-    def _get_available_capital(
-        self,
-        strategy_id: int,
-        initial_capital: float,
-        current_positions: Optional[List[Dict[str, Any]]] = None,
-        current_price: Optional[float] = None,
-        symbol: str = "",
-    ) -> float:
-        """获取当前策略可用于仓位计算的净值口径资金。"""
-        return self._calculate_current_equity(
-            strategy_id,
-            initial_capital,
-            current_positions=current_positions,
-            current_price=current_price,
-            symbol=symbol,
-        )
+        return []
 
     def _calculate_current_equity(
         self,
@@ -3463,544 +1571,372 @@ class TradingExecutor:
         current_positions: Optional[List[Dict[str, Any]]] = None,
         current_price: Optional[float] = None,
         symbol: str = "",
+        current_prices: Optional[Mapping[str, float]] = None,
     ) -> float:
-        realized_pnl = 0.0
-        unrealized_pnl = 0.0
+        realized = 0.0
         try:
             with get_db_connection() as db:
-                cursor = db.cursor()
-                cursor.execute(
+                cur = db.cursor()
+                cur.execute(
                     """
-                    SELECT COALESCE(SUM(COALESCE(profit, 0) - COALESCE(commission, 0)), 0) AS realized_pnl
-                    FROM qd_strategy_trades
-                    WHERE strategy_id = %s
-                    """,
-                    (strategy_id,)
-                )
-                row = cursor.fetchone() or {}
-                realized_pnl = float(row.get('realized_pnl') or 0.0)
-                cursor.close()
-        except Exception as e:
-            logger.warning(f"Failed to calculate realized pnl for strategy {strategy_id}: {e}")
-
-        positions = list(current_positions or [])
-        if not positions:
-            try:
-                positions = self._get_all_positions(strategy_id) or []
-            except Exception:
-                positions = []
-
-        normalized_symbol = (symbol or "").split(':')[0]
-        for pos in positions:
-            try:
-                side = str(pos.get('side') or '').strip().lower()
-                size = float(pos.get('size') or 0.0)
-                entry_price = float(pos.get('entry_price') or 0.0)
-                if size <= 0 or entry_price <= 0 or side not in ('long', 'short'):
-                    continue
-
-                mark_price = pos.get('current_price')
-                pos_symbol = str(pos.get('symbol') or '')
-                if current_price and normalized_symbol and pos_symbol.split(':')[0] == normalized_symbol:
-                    mark_price = current_price
-                mark_price = float(mark_price or 0.0)
-                if mark_price <= 0:
-                    continue
-
-                if side == 'long':
-                    unrealized_pnl += (mark_price - entry_price) * size
-                else:
-                    unrealized_pnl += (entry_price - mark_price) * size
-            except Exception:
-                continue
-
-        equity = float(initial_capital or 0.0) + realized_pnl + unrealized_pnl
-        return max(0.0, equity)
-
-    def _current_position_value(
-        self,
-        current_positions: Optional[List[Dict[str, Any]]],
-        current_price: Optional[float],
-    ) -> float:
-        """Calculate total USDT notional of all open positions."""
-        total = 0.0
-        for pos in (current_positions or []):
-            try:
-                size = float(pos.get("size") or 0)
-                entry = float(pos.get("entry_price") or 0)
-                mark = float(current_price or entry or 0)
-                if size > 0 and mark > 0:
-                    total += size * mark
-            except Exception:
-                continue
-        return total
-
-    def _get_daily_pnl(self, strategy_id: int) -> float:
-        """Get today's realized PnL (profit minus fees) for the strategy."""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                cursor.execute(
-                    """
-                    SELECT COALESCE(SUM(COALESCE(profit, 0) - COALESCE(commission, 0)), 0) AS daily_pnl
-                    FROM qd_strategy_trades
-                    WHERE strategy_id = %s AND created_at::date = CURRENT_DATE
+                    SELECT COALESCE(SUM(COALESCE(profit, 0) - COALESCE(commission_quote, 0)), 0) AS realized_pnl
+                    FROM qd_strategy_trades WHERE strategy_id = %s
                     """,
                     (strategy_id,),
                 )
-                row = cursor.fetchone() or {}
-                cursor.close()
-                return float(row.get("daily_pnl") or 0.0)
-        except Exception as e:
-            logger.warning(f"Failed to get daily pnl for strategy {strategy_id}: {e}")
+                realized = float((cur.fetchone() or {}).get("realized_pnl") or 0)
+                cur.close()
+        except Exception as exc:
+            logger.warning("Failed to calculate realized PnL for strategy %s: %s", strategy_id, exc)
+        unrealized = 0.0
+        def normalized_symbol(value: Any) -> str:
+            text = str(value or "").strip()
+            text = text.rpartition("::")[0] if "::" in text else text
+            text = text.split(":", 1)[-1] if ":" in text else text
+            return text.split("@", 1)[0].upper()
+
+        base_symbol = normalized_symbol(symbol)
+        marks = {
+            normalized_symbol(key): float(value or 0.0)
+            for key, value in (current_prices or {}).items()
+            if float(value or 0.0) > 0
+        }
+        for row in current_positions or []:
+            side = str(row.get("side") or "").lower()
+            size = float(row.get("size") or 0)
+            entry = float(row.get("entry_price") or 0)
+            mark = float(row.get("current_price") or 0)
+            row_symbol = normalized_symbol(row.get("symbol"))
+            if marks.get(row_symbol, 0.0) > 0:
+                mark = marks[row_symbol]
+            elif current_price and row_symbol == base_symbol:
+                mark = float(current_price)
+            if size <= 0 or entry <= 0 or mark <= 0:
+                continue
+            unrealized += (mark - entry) * size if side == "long" else (entry - mark) * size
+        return max(0.0, float(initial_capital or 0) + realized + unrealized)
+
+    @staticmethod
+    def _target_amount(
+        intent: OrderIntent,
+        current: float,
+        capital: float,
+        price: float,
+        *,
+        leverage: float = 1.0,
+        market_type: str = "spot",
+    ) -> float:
+        notional_multiplier = (
+            max(1.0, float(leverage or 1.0))
+            if str(market_type or "").lower() != "spot"
+            else 1.0
+        )
+        if intent.kind == "quantity":
+            return current + float(intent.value)
+        if intent.kind == "value":
+            return current + float(intent.value) * notional_multiplier / price
+        if intent.kind == "target_quantity":
+            return float(intent.value)
+        if intent.kind == "target_value":
+            return float(intent.value) * notional_multiplier / price
+        if intent.kind == "target_percent":
+            return capital * float(intent.value) * notional_multiplier / price
+        raise RuntimeError(f"strategyV2.orderKindUnsupported:{intent.kind}")
+
+    @staticmethod
+    def _direction_constrained_target(
+        target: float,
+        *,
+        direction_mode: str = "",
+    ) -> float:
+        from app.services.strategy_direction import normalize_direction_mode
+
+        mode = normalize_direction_mode(direction_mode)
+        value = float(target or 0.0)
+        if mode == "long_only" and value < 0:
             return 0.0
+        if mode == "short_only" and value > 0:
+            return 0.0
+        return value
 
-    def _record_trade(self, strategy_id: int, symbol: str, type: str, price: float, amount: float, value: float, profit: float = None, commission: float = None):
-        """记录交易到数据库"""
-        try:
-            # Get user_id from strategy
-            user_id = 1
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                try:
-                    cursor.execute("SELECT user_id FROM qd_strategies_trading WHERE id = %s", (strategy_id,))
-                    row = cursor.fetchone()
-                    user_id = int((row or {}).get('user_id') or 1)
-                except Exception:
-                    pass
-                query = """
-                    INSERT INTO qd_strategy_trades (
-                        user_id, strategy_id, symbol, type, price, amount, value, commission, profit, created_at
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
-                    )
-                """
-                cursor.execute(query, (user_id, strategy_id, symbol, type, price, amount, value, commission or 0, profit))
-                db.commit()
-                cursor.close()
-        except Exception as e:
-            logger.error(f"Failed to record trade: {e}")
-
-    def _update_position(
-        self,
-        strategy_id: int,
-        symbol: str,
-        side: str,
-        size: float,
-        entry_price: float,
-        current_price: float,
-        highest_price: float = 0.0,
-        lowest_price: float = 0.0,
-    ):
-        """更新持仓状态"""
-        try:
-            # Get user_id from strategy
-            user_id = 1
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                try:
-                    cursor.execute("SELECT user_id FROM qd_strategies_trading WHERE id = %s", (strategy_id,))
-                    row = cursor.fetchone()
-                    user_id = int((row or {}).get('user_id') or 1)
-                except Exception:
-                    pass
-                # 简化：直接 Update 或 Insert
-                upsert_query = """
-                    INSERT INTO qd_strategy_positions (
-                        user_id, strategy_id, symbol, side, size, entry_price, current_price, highest_price, lowest_price, updated_at
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
-                    ) ON CONFLICT(strategy_id, symbol, side) DO UPDATE SET
-                        size = excluded.size,
-                        entry_price = excluded.entry_price,
-                        current_price = excluded.current_price,
-                        highest_price = CASE WHEN excluded.highest_price > 0 THEN excluded.highest_price ELSE qd_strategy_positions.highest_price END,
-                        lowest_price = CASE WHEN excluded.lowest_price > 0 THEN excluded.lowest_price ELSE qd_strategy_positions.lowest_price END,
-                        updated_at = NOW()
-                """
-                cursor.execute(upsert_query, (
-                    user_id, strategy_id, symbol, side, size, entry_price, current_price, highest_price, lowest_price
-                ))
-                db.commit()
-                cursor.close()
-        except Exception as e:
-            logger.error(f"Failed to update position: {e}")
-
-    def _close_position(self, strategy_id: int, symbol: str, side: str):
-        """平仓：删除持仓记录"""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                cursor.execute("DELETE FROM qd_strategy_positions WHERE strategy_id = %s AND symbol = %s AND side = %s", (strategy_id, symbol, side))
-                db.commit()
-                cursor.close()
-        except Exception as e:
-            logger.error(f"Failed to close position: {e}")
-    
-    def _delete_position_by_id(self, position_id: int):
-         pass
-
-    def _update_positions(self, strategy_id: int, symbol: str, current_price: float):
-        """更新所有持仓的当前价格"""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                cursor.execute("UPDATE qd_strategy_positions SET current_price = %s WHERE strategy_id = %s AND symbol = %s", (current_price, strategy_id, symbol))
-                db.commit()
-                cursor.close()
-        except Exception:
-            pass
-            
-    def _get_indicator_code_from_db(self, indicator_id: int) -> Optional[str]:
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                cursor.execute("SELECT code FROM qd_indicator_codes WHERE id = %s", (indicator_id,))
-                result = cursor.fetchone()
-                return result['code'] if result else None
-        except:
-            return None
-    
-    def _get_all_positions(self, strategy_id: int) -> List[Dict[str, Any]]:
-        """获取策略的所有持仓（截面策略使用）"""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    SELECT id, symbol, side, size, entry_price, current_price, highest_price, lowest_price
-                    FROM qd_strategy_positions
-                    WHERE strategy_id = %s
-                """, (strategy_id,))
-                return cursor.fetchall() or []
-        except Exception as e:
-            logger.error(f"Failed to get all positions: {e}")
+    @staticmethod
+    def _order_plan(current: float, target: float) -> list[tuple[str, float]]:
+        epsilon = 1e-12
+        if abs(target - current) <= epsilon:
             return []
-    
-    def _should_rebalance(self, strategy_id: int, rebalance_frequency: str) -> bool:
-        """检查是否应该调仓"""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                cursor.execute("""
-                    SELECT last_rebalance_at FROM qd_strategies_trading WHERE id = %s
-                """, (strategy_id,))
-                result = cursor.fetchone()
-                if not result or not result.get('last_rebalance_at'):
-                    return True
-                
-                last_rebalance = result['last_rebalance_at']
-                if isinstance(last_rebalance, str):
-                    from datetime import datetime
-                    last_rebalance = datetime.fromisoformat(last_rebalance.replace('Z', '+00:00'))
-                
-                now = datetime.now()
-                delta = now - last_rebalance
-                
-                if rebalance_frequency == 'daily':
-                    return delta.days >= 1
-                elif rebalance_frequency == 'weekly':
-                    return delta.days >= 7
-                elif rebalance_frequency == 'monthly':
-                    return delta.days >= 30
-                return True
-        except Exception as e:
-            logger.error(f"Failed to check rebalance: {e}")
-            return True
-    
-    def _update_last_rebalance(self, strategy_id: int):
-        """更新上次调仓时间"""
-        try:
-            with get_db_connection() as db:
-                cursor = db.cursor()
-                # Try to update, if column doesn't exist, ignore
-                try:
-                    cursor.execute("""
-                        UPDATE qd_strategies_trading 
-                        SET last_rebalance_at = NOW() 
-                        WHERE id = %s
-                    """, (strategy_id,))
-                    db.commit()
-                except Exception:
-                    # Column may not exist, that's OK
-                    pass
-                cursor.close()
-        except Exception as e:
-            logger.warning(f"Failed to update last_rebalance_at: {e}")
-    
-    def _execute_cross_sectional_indicator(
-        self,
-        indicator_code: str,
-        symbols: List[str],
-        trading_config: Dict[str, Any],
-        market_category: str,
-        timeframe: str
-    ) -> Optional[Dict[str, Any]]:
-        """
-        执行截面策略指标，返回所有标的的评分和排序
-        """
-        try:
-            # 获取所有标的的K线数据
-            all_data = {}
-            for symbol in symbols:
-                try:
-                    klines = self._fetch_latest_kline(symbol, timeframe, limit=200, market_category=market_category)
-                    if klines and len(klines) >= 2:
-                        df = self._klines_to_dataframe(klines)
-                        if len(df) > 0:
-                            all_data[symbol] = df
-                except Exception as e:
-                    logger.warning(f"Failed to fetch data for {symbol}: {e}")
-                    continue
-            
-            if not all_data:
-                logger.error("No data available for cross-sectional strategy")
-                return None
-            
-            # 准备执行环境
-            exec_env = {
-                'symbols': list(all_data.keys()),
-                'data': all_data,  # {symbol: df}
-                'scores': {},  # 用于存储评分
-                'rankings': [],  # 用于存储排序
-                'np': np,
-                'pd': pd,
-                'trading_config': trading_config,
-                'config': trading_config,
-            }
-            
-            from app.utils.safe_exec import build_safe_builtins, safe_exec_with_validation
+        if current > epsilon and target < -epsilon:
+            return [("close_long", current), ("open_short", abs(target))]
+        if current < -epsilon and target > epsilon:
+            return [("close_short", abs(current)), ("open_long", target)]
+        if current > epsilon:
+            if target <= epsilon:
+                return [("close_long", current)]
+            delta = target - current
+            return [("add_long" if delta > 0 else "reduce_long", abs(delta))]
+        if current < -epsilon:
+            if target >= -epsilon:
+                return [("close_short", abs(current))]
+            delta = target - current
+            return [("add_short" if delta < 0 else "reduce_short", abs(delta))]
+        return [("open_long" if target > 0 else "open_short", abs(target))]
 
-            exec_env['__builtins__'] = build_safe_builtins()
-
-            exec_result = safe_exec_with_validation(
-                code=indicator_code,
-                exec_globals=exec_env,
-                timeout=60,
-            )
-            if not exec_result['success']:
-                raise ValueError(f"Cross-sectional indicator failed: {exec_result['error']}")
-            
-            scores = exec_env.get('scores', {})
-            rankings = exec_env.get('rankings', [])
-            
-            # 如果没有提供rankings，根据scores排序
-            if not rankings and scores:
-                rankings = sorted(scores.keys(), key=lambda x: scores.get(x, 0), reverse=True)
-            
-            return {
-                'scores': scores,
-                'rankings': rankings
-            }
-        except Exception as e:
-            logger.error(f"Failed to execute cross-sectional indicator: {e}")
-            logger.error(traceback.format_exc())
+    def _load_strategy(self, strategy_id: int) -> dict[str, Any] | None:
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute("SELECT * FROM qd_strategies_trading WHERE id = %s", (int(strategy_id),))
+            row = cur.fetchone()
+            cur.close()
+        if not isinstance(row, dict):
             return None
-    
-    def _generate_cross_sectional_signals(
+        for key in ("trading_config", "exchange_config", "notification_config"):
+            row[key] = _json_object(row.get(key))
+        return row
+
+    @staticmethod
+    def _load_schedule_timezone(user_id: int) -> str:
+        fallback = str(os.getenv("TZ") or "UTC").strip() or "UTC"
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    "SELECT COALESCE(timezone, '') AS timezone FROM qd_users WHERE id = %s",
+                    (int(user_id),),
+                )
+                row = cur.fetchone() or {}
+                cur.close()
+            return str(row.get("timezone") or fallback).strip() or fallback
+        except Exception:
+            return fallback
+
+    @staticmethod
+    def _intent_signal_timestamp(intent: OrderIntent, fallback: Any) -> int:
+        value = pd.Timestamp(intent.signal_time if intent.signal_time is not None else fallback)
+        if value.tzinfo is None:
+            value = value.tz_localize("UTC")
+        return int(value.timestamp())
+
+    @staticmethod
+    def _load_source(strategy: dict[str, Any]) -> tuple[int, str]:
+        trading_config = _json_object(strategy.get("trading_config"))
+        source_id = int(trading_config.get("script_source_id") or 0)
+        if source_id <= 0:
+            raise RuntimeError("strategyV2.sourceRequired")
+        source = get_script_source_service().get_source(
+            source_id,
+            user_id=int(strategy.get("user_id") or 0),
+        )
+        code = str((source or {}).get("code") or "").strip()
+        if not code:
+            raise RuntimeError("strategyV2.codeRequired")
+        from app.services.strategy_runtime.bot_type import resolve_bot_type
+        from app.services.strategy_runtime.robot_v2 import migrate_legacy_robot_v2_source
+
+        bot_type = resolve_bot_type(strategy, trading_config)
+        migrated = migrate_legacy_robot_v2_source(code, bot_type) if bot_type else code
+        if migrated != code:
+            # Upgrade generated legacy allocation units at the execution
+            # boundary. The source record stays immutable; a future editor
+            # save can persist the newest generated template explicitly.
+            append_strategy_log(
+                int(strategy.get("id") or 0),
+                "warning",
+                f"Legacy {bot_type} robot allocation contract upgraded for this run",
+            )
+            code = migrated
+        return source_id, code
+
+    def _is_strategy_running(self, strategy_id: int, thread: threading.Thread) -> bool:
+        with self.lock:
+            if self.running_strategies.get(strategy_id) is not thread:
+                return False
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute("SELECT status FROM qd_strategies_trading WHERE id = %s", (strategy_id,))
+            row = cur.fetchone() or {}
+            cur.close()
+        return str(row.get("status") or "").lower() == "running"
+
+    @staticmethod
+    def _mark_stopped(strategy_id: int) -> None:
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    "UPDATE qd_strategies_trading SET status = 'stopped', updated_at = NOW() WHERE id = %s",
+                    (strategy_id,),
+                )
+                db.commit()
+                cur.close()
+        except Exception:
+            logger.exception("Failed to persist stopped status for strategy %s", strategy_id)
+
+    def _get_current_positions(self, strategy_id: int, symbol: str) -> list[dict[str, Any]]:
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                SELECT id, symbol, side, size, entry_price, current_price,
+                       highest_price, lowest_price, updated_at
+                FROM qd_strategy_positions
+                WHERE strategy_id = %s AND split_part(symbol, ':', 1) = split_part(%s, ':', 1)
+                """,
+                (strategy_id, symbol),
+            )
+            rows = cur.fetchall() or []
+            cur.close()
+        return [dict(row) for row in rows]
+
+    def _positions_by_symbol(
         self,
         strategy_id: int,
-        rankings: List[str],
-        scores: Dict[str, float],
-        trading_config: Dict[str, Any]
-    ) -> List[Dict[str, Any]]:
-        """
-        根据排序结果生成截面策略信号
-        """
-        portfolio_size = trading_config.get('portfolio_size', 10)
-        long_ratio = float(trading_config.get('long_ratio', 0.5))
-        
-        # 选择持仓标的
-        long_count = int(portfolio_size * long_ratio)
-        short_count = portfolio_size - long_count
-        
-        long_symbols = set(rankings[:long_count]) if long_count > 0 else set()
-        short_symbols = set(rankings[-short_count:]) if short_count > 0 and len(rankings) >= short_count else set()
-        
-        # 获取当前持仓
-        current_positions = self._get_all_positions(strategy_id)
-        current_long = {p['symbol'] for p in current_positions if p.get('side') == 'long'}
-        current_short = {p['symbol'] for p in current_positions if p.get('side') == 'short'}
-        
-        signals = []
-        
-        # 生成做多信号
-        for symbol in long_symbols:
-            if symbol not in current_long:
-                # 如果当前没有多仓，开多
-                if symbol in current_short:
-                    # 如果当前是空仓，先平空再开多
-                    signals.append({
-                        'symbol': symbol,
-                        'type': 'close_short',
-                        'score': scores.get(symbol, 0)
-                    })
-                signals.append({
-                    'symbol': symbol,
-                    'type': 'open_long',
-                    'score': scores.get(symbol, 0)
-                })
-        
-        # 平掉不在做多列表中的多仓
-        for symbol in current_long:
-            if symbol not in long_symbols:
-                signals.append({
-                    'symbol': symbol,
-                    'type': 'close_long',
-                    'score': scores.get(symbol, 0)
-                })
-        
-        # 生成做空信号
-        for symbol in short_symbols:
-            if symbol not in current_short:
-                # 如果当前没有空仓，开空
-                if symbol in current_long:
-                    # 如果当前是多仓，先平多再开空
-                    signals.append({
-                        'symbol': symbol,
-                        'type': 'close_long',
-                        'score': scores.get(symbol, 0)
-                    })
-                signals.append({
-                    'symbol': symbol,
-                    'type': 'open_short',
-                    'score': scores.get(symbol, 0)
-                })
-        
-        # 平掉不在做空列表中的空仓
-        for symbol in current_short:
-            if symbol not in short_symbols:
-                signals.append({
-                    'symbol': symbol,
-                    'type': 'close_short',
-                    'score': scores.get(symbol, 0)
-                })
-        
-        return signals
-    
-    def _run_cross_sectional_strategy_loop(
-        self,
-        strategy_id: int,
-        strategy: Dict[str, Any],
-        trading_config: Dict[str, Any],
-        indicator_config: Dict[str, Any],
-        ai_model_config: Dict[str, Any],
-        execution_mode: str,
-        notification_config: Dict[str, Any],
-        strategy_name: str,
-        market_category: str,
-        market_type: str,
-        leverage: float,
-        initial_capital: float,
-        indicator_code: str,
-        indicator_id: Optional[int]
-    ):
-        """
-        截面策略执行循环
-        """
-        logger.info(f"Starting cross-sectional strategy loop for strategy {strategy_id}")
-        
-        symbol_list = trading_config.get('symbol_list', [])
-        if not symbol_list:
-            logger.error(f"Strategy {strategy_id} has no symbol_list for cross-sectional strategy")
-            return
-        
-        timeframe = trading_config.get('timeframe', '1H')
-        rebalance_frequency = trading_config.get('rebalance_frequency', 'daily')
-        tick_interval_sec = int(trading_config.get('decide_interval', 300))
-        
-        last_tick_time = 0
-        last_rebalance_time = 0
-        
-        while True:
+        candidates: list[dict[str, Any]],
+        *,
+        strategy: dict[str, Any] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        from app.services.strategy_live_guard import resolve_strategy_direction_mode
+
+        output: dict[str, dict[str, Any]] = {}
+        strategy_row = strategy if isinstance(strategy, dict) else (self._load_strategy(strategy_id) or {})
+        owns_both_legs = resolve_strategy_direction_mode(strategy_row) in {"both", "neutral"}
+        for member in candidates:
+            key = str(member.get("key") or "")
+            rows = self._get_current_positions(strategy_id, str(member.get("symbol") or ""))
+            if not rows:
+                continue
+            selected_rows = rows if owns_both_legs else rows[:1]
+            for row in selected_rows:
+                side = str(row.get("side") or "long").strip().lower()
+                if side not in {"long", "short"}:
+                    side = "long"
+                position_key = f"{key}::{side}" if owns_both_legs else key
+                output[position_key] = {
+                    "amount": row.get("size") or 0,
+                    "side": side,
+                    "position_side": side if owns_both_legs else "",
+                    "avg_cost": row.get("entry_price") or 0,
+                    "last_price": row.get("current_price") or 0,
+                }
+        return output
+
+    @staticmethod
+    def _live_prices(candidates: list[dict[str, Any]]) -> dict[str, float]:
+        prices: dict[str, float] = {}
+        for member in candidates:
             try:
-                # 检查策略状态
-                if not self._is_strategy_running(strategy_id):
-                    logger.info(f"Cross-sectional strategy {strategy_id} stopped")
-                    break
-                
-                current_time = time.time()
-                
-                # Sleep until next tick
-                if last_tick_time > 0:
-                    sleep_sec = (last_tick_time + tick_interval_sec) - current_time
-                    if sleep_sec > 0:
-                        time.sleep(min(sleep_sec, 1.0))
-                        continue
-                last_tick_time = current_time
-                
-                # 检查是否需要调仓
-                if not self._should_rebalance(strategy_id, rebalance_frequency):
-                    continue
-                
-                logger.info(f"Cross-sectional strategy {strategy_id} rebalancing...")
-                
-                # 执行截面指标
-                result = self._execute_cross_sectional_indicator(
-                    indicator_code, symbol_list, trading_config, market_category, timeframe
+                ticker = DataSourceFactory.get_ticker(
+                    str(member.get("market") or ""),
+                    str(member.get("symbol") or ""),
+                    exchange_id=str(member.get("exchange_id") or "") or None,
+                    market_type=str(member.get("market_type") or "") or None,
                 )
-                
-                if not result:
-                    logger.warning(f"Cross-sectional indicator returned no result")
+                price = float((ticker or {}).get("last") or (ticker or {}).get("close") or 0)
+                if price > 0:
+                    prices[str(member.get("key") or "")] = price
+            except Exception as exc:
+                logger.warning("Price fetch failed for %s: %s", member.get("key"), exc)
+        return prices
+
+    @classmethod
+    def _execution_account_prices(
+        cls,
+        candidates: list[dict[str, Any]],
+        exchange_config: dict[str, Any],
+        client_holder: dict[str, Any],
+    ) -> dict[str, float]:
+        prices = cls._live_prices(candidates)
+        try:
+            from app.services.live_trading.factory import create_client
+            from app.services.live_trading.symbols import to_okx_spot_inst_id, to_okx_swap_inst_id
+
+            market_type = str((candidates[0] if candidates else {}).get("market_type") or "swap")
+            client = client_holder.get("client")
+            if client is None:
+                client = create_client(exchange_config, market_type=market_type)
+                client_holder["client"] = client
+            exchange_id = str(exchange_config.get("exchange_id") or "").strip().lower()
+            for member in candidates:
+                if str(member.get("market") or "") != "Crypto":
                     continue
-                
-                # 生成信号
-                signals = self._generate_cross_sectional_signals(
-                    strategy_id, result['rankings'], result['scores'], trading_config
-                )
-                
-                if not signals:
-                    logger.info(f"No rebalancing needed for strategy {strategy_id}")
-                    self._update_last_rebalance(strategy_id)
-                    continue
-                
-                logger.info(f"Generated {len(signals)} signals for cross-sectional strategy {strategy_id}")
-                
-                # 批量执行交易
-                from concurrent.futures import ThreadPoolExecutor, as_completed
-                with ThreadPoolExecutor(max_workers=min(10, len(signals))) as executor:
-                    futures = {}
-                    for signal in signals:
-                        future = executor.submit(
-                            self._execute_signal,
-                            strategy_id=strategy_id,
-                            strategy_name=strategy_name,
-                            exchange=None,  # Signal mode
-                            symbol=signal['symbol'],
-                            current_price=0.0,  # Will be fetched in _execute_signal
-                            signal_type=signal['type'],
-                            position_size=None,
-                            current_positions=[],
-                            trade_direction='both',
-                            leverage=leverage,
-                            initial_capital=initial_capital,
-                            market_type=market_type,
-                            market_category=market_category,
-                            margin_mode='cross',
-                            stop_loss_price=None,
-                            take_profit_price=None,
-                            execution_mode=execution_mode,
-                            notification_config=notification_config,
-                            trading_config=trading_config,
-                            ai_model_config=ai_model_config,
-                            signal_ts=int(current_time)
+                symbol = str(member.get("symbol") or "")
+                price = 0.0
+                if hasattr(client, "get_mark_price"):
+                    price = float(client.get_mark_price(symbol=symbol) or 0.0)
+                elif hasattr(client, "get_ticker"):
+                    if exchange_id == "okx":
+                        is_spot = str(member.get("market_type") or "").lower() == "spot"
+                        inst_id = to_okx_spot_inst_id(symbol) if is_spot else to_okx_swap_inst_id(symbol)
+                        ticker = client.get_ticker(inst_id=inst_id)
+                    else:
+                        ticker = client.get_ticker(symbol=symbol)
+                    if isinstance(ticker, dict):
+                        price = float(
+                            ticker.get("last")
+                            or ticker.get("lastPrice")
+                            or ticker.get("lastPr")
+                            or ticker.get("lastPx")
+                            or ticker.get("markPrice")
+                            or ticker.get("price")
+                            or ticker.get("close")
+                            or 0.0
                         )
-                        futures[future] = signal
-                    
-                    # 等待所有交易完成
-                    for future in as_completed(futures):
-                        signal = futures[future]
-                        try:
-                            result = future.result(timeout=30)
-                            if result:
-                                logger.info(f"Successfully executed signal: {signal['symbol']} {signal['type']}")
-                        except Exception as e:
-                            logger.error(f"Failed to execute signal {signal['symbol']} {signal['type']}: {e}")
-                
-                # 更新调仓时间
-                self._update_last_rebalance(strategy_id)
-                last_rebalance_time = current_time
-                
-            except Exception as e:
-                logger.error(f"Cross-sectional strategy loop error: {e}")
-                logger.error(traceback.format_exc())
-                time.sleep(5)  # Wait before retrying
+                if price > 0:
+                    prices[str(member.get("key") or "")] = price
+        except Exception as exc:
+            logger.warning("Execution-account price fetch failed: %s", exc)
+        return prices
+
+    @staticmethod
+    def _heartbeat(
+        strategy_id: int,
+        run_id: int,
+        primary: dict[str, Any],
+        prices: dict[str, float],
+        pending_count: int,
+        *,
+        loop_latency_ms: int = 0,
+        status: str = "healthy",
+        last_error: str = "",
+        price_source: str = "",
+        price_age_ms: int = 0,
+        trigger_mode: str = "",
+        fill_transport: str = "",
+    ) -> None:
+        record_runtime_heartbeat(
+            strategy_id=strategy_id,
+            strategy_run_id=run_id,
+            symbol=str(primary.get("symbol") or ""),
+            price=float(prices.get(str(primary.get("key") or ""), 0)),
+            pending_signal_count=pending_count,
+            loop_latency_ms=loop_latency_ms,
+            status=status,
+            last_error=last_error,
+            price_source=price_source,
+            price_age_ms=price_age_ms,
+            trigger_mode=trigger_mode,
+            fill_transport=fill_transport,
+        )
+
+
+def _json_object(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _member_key(member: dict[str, Any]) -> str:
+    market = str(member.get("market") or "")
+    symbol = str(member.get("symbol") or "")
+    exchange_id = str(member.get("exchange_id") or "")
+    market_type = str(member.get("market_type") or "")
+    suffix = f"@{exchange_id}" if exchange_id else ""
+    if suffix and market_type:
+        suffix += f":{market_type}"
+    elif market_type:
+        suffix = f"@{market_type}"
+    return f"{market}:{symbol}{suffix}"

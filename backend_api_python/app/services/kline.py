@@ -24,7 +24,9 @@ class KlineService:
         symbol: str,
         timeframe: str,
         limit: int = 300,
-        before_time: Optional[int] = None
+        before_time: Optional[int] = None,
+        exchange_id: Optional[str] = None,
+        market_type: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         获取K线数据
@@ -35,32 +37,34 @@ class KlineService:
             timeframe: 时间周期
             limit: 数据条数
             before_time: 获取此时间之前的数据
+            exchange_id: 加密货币运行中策略 — 策略绑定的交易所
+            market_type: 加密货币运行中策略 — spot 或 swap
             
         Returns:
             K线数据列表
         """
-        # 构建缓存键（历史数据不缓存）
+        normalized_market = DataSourceFactory.normalize_market(market or "")
+        ex_key = (exchange_id or "").strip().lower()
+        mt_key = (market_type or "").strip().lower()
         if not before_time:
-            cache_key = f"kline:{market}:{symbol}:{timeframe}:{limit}"
+            cache_key = f"kline:{normalized_market}:{ex_key}:{mt_key}:{symbol}:{timeframe}:{limit}"
             cached = self.cache.get(cache_key)
             if cached:
-                # logger.info(f"命中缓存: {cache_key}")
                 return cached
         
-        # 获取数据
         klines = DataSourceFactory.get_kline(
-            market=market,
+            market=normalized_market,
             symbol=symbol,
             timeframe=timeframe,
             limit=limit,
-            before_time=before_time
+            before_time=before_time,
+            exchange_id=exchange_id,
+            market_type=market_type,
         )
         
-        # 设置缓存（仅最新数据）
         if klines and not before_time:
             ttl = self.cache_ttl.get(timeframe, 300)
             self.cache.set(cache_key, klines, ttl)
-            # logger.info(f"缓存设置: {cache_key}, TTL: {ttl}s")
         
         return klines
     
@@ -71,7 +75,14 @@ class KlineService:
             return klines[-1]
         return None
     
-    def get_realtime_price(self, market: str, symbol: str, force_refresh: bool = False) -> Dict[str, Any]:
+    def get_realtime_price(
+        self,
+        market: str,
+        symbol: str,
+        force_refresh: bool = False,
+        exchange_id: Optional[str] = None,
+        market_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         获取实时价格（优先使用 ticker API，降级使用分钟 K 线）
         
@@ -92,10 +103,10 @@ class KlineService:
                 'source': 数据来源 ('ticker' 或 'kline')
             }
         """
-        # 构建缓存键（短时间缓存，避免频繁请求）
-        cache_key = f"realtime_price:{market}:{symbol}"
+        ex_key = (exchange_id or "").strip().lower()
+        mt_key = (market_type or "").strip().lower()
+        cache_key = f"realtime_price:{market}:{ex_key}:{mt_key}:{symbol}"
         
-        # 如果不是强制刷新，尝试使用缓存
         if not force_refresh:
             cached = self.cache.get(cache_key)
             if cached:
@@ -112,9 +123,10 @@ class KlineService:
             'source': 'unknown'
         }
         
-        # 优先尝试使用 ticker API 获取实时价格
         try:
-            ticker = DataSourceFactory.get_ticker(market, symbol)
+            ticker = DataSourceFactory.get_ticker(
+                market, symbol, exchange_id=exchange_id, market_type=market_type
+            )
             if ticker and ticker.get('last', 0) > 0:
                 result = {
                     'price': ticker.get('last', 0),
@@ -126,15 +138,15 @@ class KlineService:
                     'previousClose': ticker.get('previousClose', 0),
                     'source': 'ticker'
                 }
-                # 缓存 30 秒
                 self.cache.set(cache_key, result, 30)
                 return result
         except Exception as e:
             logger.debug(f"Ticker API failed for {market}:{symbol}, falling back to kline: {e}")
         
-        # 降级：使用 1 分钟 K 线
         try:
-            klines = self.get_kline(market, symbol, '1m', 2)
+            klines = self.get_kline(
+                market, symbol, '1m', 2, exchange_id=exchange_id, market_type=market_type
+            )
             if klines and len(klines) > 0:
                 latest = klines[-1]
                 prev_close = klines[-2]['close'] if len(klines) > 1 else latest.get('open', 0)
@@ -153,15 +165,20 @@ class KlineService:
                     'previousClose': prev_close,
                     'source': 'kline_1m'
                 }
-                # 缓存 30 秒
                 self.cache.set(cache_key, result, 30)
                 return result
         except Exception as e:
             logger.debug(f"1m kline failed for {market}:{symbol}, trying daily: {e}")
         
-        # 最后降级：使用日线数据（适用于非交易时间）
         try:
-            klines = self.get_kline(market, symbol, '1D', 2)
+            klines = self.get_kline(
+                market,
+                symbol,
+                '1D',
+                2,
+                exchange_id=exchange_id,
+                market_type=market_type,
+            )
             if klines and len(klines) > 0:
                 latest = klines[-1]
                 prev_close = klines[-2]['close'] if len(klines) > 1 else latest.get('open', 0)
@@ -180,7 +197,6 @@ class KlineService:
                     'previousClose': prev_close,
                     'source': 'kline_1d'
                 }
-                # 日线数据缓存 5 分钟
                 self.cache.set(cache_key, result, 300)
                 return result
         except Exception as e:

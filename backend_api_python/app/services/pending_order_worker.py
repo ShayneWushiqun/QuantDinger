@@ -3,13 +3,14 @@ Pending order worker.
 
 This worker polls `pending_orders` periodically and dispatches orders based on `execution_mode`:
 - signal: send notifications (no real trading).
-- live: not implemented (paper mode only).
+- live: dispatch normalized live orders through exchange and broker clients.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,41 +19,122 @@ from app.services.signal_notifier import SignalNotifier
 from app.services.exchange_execution import load_strategy_configs, resolve_exchange_config, safe_exchange_config_for_log
 from app.services.live_trading.execution import place_order_from_signal
 from app.services.live_trading.factory import create_client
-from app.services.live_trading.records import apply_fill_to_local_position, record_trade
-from app.services.live_trading.base import LiveTradingError
+from app.services.live_trading.records import (
+    ensure_position_ledger_schema,
+    normalize_strategy_symbol,
+    strategy_allowed_symbols,
+)
+from app.services.live_trading.account_configuration import (
+    requires_derivatives_account_configuration,
+)
+from app.services.live_trading.strategy_position_sync import (
+    strategy_uses_fill_ledger,
+)
+from app.services.live_trading.account_positions import (
+    account_legs_from_exchange_maps,
+    sync_account_positions,
+)
+from app.services.live_trading.adapters import LiveOrderPhaseAdapter
+from app.services.live_trading.contracts import OrderIntent
+from app.services.live_trading.executors import (
+    LimitThenMarketExecutor,
+    MarketOrderExecutor,
+    RestingLimitExecutor,
+)
+from app.services.live_trading.leg_context import (
+    credential_id_from_exchange_config,
+)
+from app.services.live_trading.position_query import resolve_reduce_only_quantity
+from app.services.live_trading.position_ownership import supports_position_coexistence
+from app.utils.pnl import calc_notional_value
+from app.services.live_trading.base import LiveTradingError, is_file_descriptor_exhausted
+from app.services.pending_orders.fill_records import (
+    persist_strategy_fill, proportional_spot_position_fill_quantity,
+    trade_close_reason_from_payload,
+)
+from app.services.pending_orders.fee_reconciliation import (
+    backfill_zero_commission_trades,
+    commission_snapshot as _commission_snapshot,
+    fee_breakdown_snapshot as _fee_breakdown_snapshot,
+    fee_breakdown_to_quote,
+    fee_storage_values,
+    incremental_fees,
+    previous_commission as _previous_commission,
+    previous_fee_breakdown as _previous_fee_breakdown,
+)
+from app.services.pending_orders.live_order_support import (
+    FillAccumulator,
+    LiveOrderNotifier,
+    LiveOrderRejected,
+    apply_execution_result,
+    build_live_order_context,
+    console_print,
+    make_client_order_id,
+    signal_to_side_pos_reduce,
+)
+from app.services.pending_orders.live_order_phases import (
+    maker_limit_price,
+    wait_live_order_fill,
+)
+from app.services.pending_orders.entry_position_guard import (
+    evaluate_entry_position_guard,
+    strategy_allows_simultaneous_legs as _strategy_allows_simultaneous_legs,
+)
+from app.services.grid.exchange_orders import query_grid_order_fill
+from app.services.pending_orders.position_sync_cache import (
+    exchange_sync_backoff_sec,
+    get_position_sync_snapshot,
+    invalidate_position_sync_snapshot_for_exchange,
+    is_exchange_rate_limit_error,
+    is_exchange_sync_backoff,
+    position_sync_cache_key,
+    set_exchange_sync_backoff,
+    set_position_sync_snapshot,
+)
+from app.services.pending_order_position_sync import PendingOrderPositionSyncMixin
+from app.services.pending_orders.sent_order_recovery import (
+    is_final_fill, normalize_live_order_status,
+    tracked_fill_baseline,
+)
+from app.services.pending_orders.order_quantities import (
+    exchange_quantity_snapshot,
+    reconciled_queue_status,
+)
+from app.services.pending_orders.broker_support import (
+    broker_order_type as _broker_order_type,
+    broker_protection_prices as _broker_protection_prices,
+    redact_exchange_json as _redact_exchange_json,
+)
 from app.services.live_trading.binance import BinanceFuturesClient
 from app.services.live_trading.binance_spot import BinanceSpotClient
 from app.services.live_trading.okx import OkxClient
 from app.services.live_trading.bitget import BitgetMixClient
 from app.services.live_trading.bitget_spot import BitgetSpotClient
 from app.services.live_trading.bybit import BybitClient
-from app.services.live_trading.coinbase_exchange import CoinbaseExchangeClient
-from app.services.live_trading.kraken import KrakenClient
-from app.services.live_trading.kraken_futures import KrakenFuturesClient
-from app.services.live_trading.kucoin import KucoinSpotClient
-from app.services.live_trading.kucoin import KucoinFuturesClient
 from app.services.live_trading.gate import GateSpotClient, GateUsdtFuturesClient
-from app.services.live_trading.deepcoin import DeepcoinClient
 from app.services.live_trading.htx import HtxClient
-from app.services.live_trading.symbols import to_okx_swap_inst_id
-from app.services.live_trading.symbols import to_gate_currency_pair
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 from app.utils.strategy_runtime_logs import append_strategy_log
+from app.services.strategy_lifecycle import (
+    auto_stop_live_strategy,
+    is_fatal_exchange_error,
+    should_skip_position_sync,
+)
 
 # Lazy import IBKR to avoid ImportError if ib_insync not installed
 IBKRClient = None
 
-# Lazy import MT5 to avoid ImportError if MetaTrader5 not installed
-MT5Client = None
 
 # Lazy import Alpaca to avoid ImportError if alpaca-py not installed
 AlpacaClient = None
 
 logger = get_logger(__name__)
 
+ALPACA_FILL_DELTA_EPSILON = 1e-8
 
-class PendingOrderWorker:
+
+class PendingOrderWorker(PendingOrderPositionSyncMixin):
     def __init__(self, poll_interval_sec: float = 1.0, batch_size: int = 50):
         self.poll_interval_sec = float(poll_interval_sec)
         self.batch_size = int(batch_size)
@@ -66,15 +148,37 @@ class PendingOrderWorker:
             self._stale_processing_sec = int(os.getenv("PENDING_ORDER_STALE_SEC", "90"))
         except Exception:
             self._stale_processing_sec = 90
-
+        self._fee_sync_retry_sec = max(60, int(os.getenv("LIVE_FEE_SYNC_RETRY_SEC", "300")))
         # Position sync self-check (best-effort): keep local positions aligned with exchange.
         self._position_sync_enabled = os.getenv("POSITION_SYNC_ENABLED", "true").lower() == "true"
-        self._position_sync_interval_sec = float(os.getenv("POSITION_SYNC_INTERVAL_SEC", "10"))
+        self._position_sync_interval_sec = float(os.getenv("POSITION_SYNC_INTERVAL_SEC", "30"))
         self._last_position_sync_ts = 0.0
+        self._exchange_catchups: set[tuple[str, int, str]] = set()
+        self._last_stream_audit: Dict[tuple[str, int, str], float] = {}
+        self._stream_audit_sec = max(10.0, float(os.getenv("EXECUTION_STREAM_REST_AUDIT_SEC", "30")))
         logger.info(f"PendingOrderWorker: sync_enabled={self._position_sync_enabled}, interval={self._position_sync_interval_sec}s")
+
+    def request_exchange_catchup(
+        self,
+        *,
+        exchange_id: str,
+        credential_id: int,
+        market_type: str,
+    ) -> None:
+        key = (
+            str(exchange_id or "").lower(),
+            int(credential_id or 0),
+            str(market_type or "").lower(),
+        )
+        with self._lock:
+            self._exchange_catchups.add(key)
 
     def start(self) -> bool:
         with self._lock:
+            try:
+                ensure_position_ledger_schema()
+            except Exception as e:
+                logger.warning("ensure_position_ledger_schema failed: %s", e)
             if self._thread and self._thread.is_alive():
                 return True
             self._stop_event.clear()
@@ -101,6 +205,9 @@ class PendingOrderWorker:
 
     def _tick(self) -> None:
         # logger.info(f"[PendingOrderWorker] _tick start. last_sync={self._last_position_sync_ts}")
+        self._sync_quick_trade_orders()
+        self._sync_alpaca_sent_orders()
+        self._sync_live_sent_orders()
         orders = self._fetch_pending_orders(limit=self.batch_size)
         # logger.info(f"[PendingOrderWorker] orders fetched: {len(orders)}")
         if not orders:
@@ -123,6 +230,179 @@ class PendingOrderWorker:
 
         self._maybe_sync_positions()
 
+    def _sync_quick_trade_orders(self, limit: int = 50) -> None:
+        """Reconcile non-terminal Quick Trade orders and protect new fills."""
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    """
+                    SELECT *
+                    FROM qd_quick_trades
+                    WHERE status IN ('submitted', 'partially_filled')
+                      AND COALESCE(exchange_order_id, '') <> ''
+                      AND created_at >= NOW() - INTERVAL '7 days'
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT %s
+                    """,
+                    (int(limit),),
+                )
+                rows = cur.fetchall() or []
+                cur.close()
+        except Exception as exc:
+            logger.debug("Quick Trade reconciliation query failed: %s", exc)
+            return
+
+        for raw_row in rows:
+            row = dict(raw_row)
+            try:
+                self._sync_one_quick_trade_order(row)
+            except Exception as exc:
+                logger.warning(
+                    "Quick Trade reconciliation failed trade_id=%s: %s",
+                    row.get("id"),
+                    exc,
+                )
+
+    def _sync_one_quick_trade_order(self, row: Dict[str, Any]) -> None:
+        from app.services.quick_trade.credentials import build_exchange_config, create_exchange_client
+        from app.services.quick_trade.orders import (
+            attach_quick_trade_protection,
+            enrich_fill,
+            quick_order_status,
+        )
+
+        trade_id = int(row.get("id") or 0)
+        user_id = int(row.get("user_id") or 0)
+        credential_id = int(row.get("credential_id") or 0)
+        if trade_id <= 0 or user_id <= 0 or credential_id <= 0:
+            return
+        market_type = str(row.get("market_type") or "swap").strip().lower()
+        stored_raw = row.get("raw_result") or {}
+        if isinstance(stored_raw, str):
+            try:
+                stored_raw = json.loads(stored_raw) or {}
+            except Exception:
+                stored_raw = {}
+        if not isinstance(stored_raw, dict):
+            stored_raw = {"raw": stored_raw}
+        metadata = stored_raw.get("_quick_trade")
+        if not isinstance(metadata, dict):
+            metadata = {}
+        margin_mode = str(metadata.get("margin_mode") or "cross").strip().lower()
+        exchange_config = build_exchange_config(
+            credential_id,
+            user_id,
+            {"market_type": market_type, "margin_mode": margin_mode, "td_mode": margin_mode},
+        )
+        client = create_exchange_client(exchange_config, market_type=market_type)
+        enrich = enrich_fill(
+            client,
+            order_id=str(row.get("exchange_order_id") or ""),
+            symbol=str(row.get("symbol") or ""),
+            market_type=market_type,
+            max_wait_sec=0.25,
+        )
+        observed_filled = max(0.0, float(enrich.get("filled") or 0.0))
+        cumulative_avg = max(0.0, float(enrich.get("avg_price") or 0.0))
+        previous_filled = max(0.0, float(row.get("filled_amount") or 0.0))
+        cumulative_filled = max(previous_filled, observed_filled)
+        if observed_filled + ALPACA_FILL_DELTA_EPSILON < previous_filled:
+            cumulative_avg = float(row.get("avg_fill_price") or 0.0)
+        protected_filled = max(0.0, float(metadata.get("protected_filled_qty") or 0.0))
+        delta_to_protect = cumulative_filled - protected_filled
+        protection_error = ""
+        metadata_changed = False
+        if delta_to_protect > ALPACA_FILL_DELTA_EPSILON and cumulative_avg > 0:
+            try:
+                protection_result = attach_quick_trade_protection(
+                    client,
+                    symbol=str(row.get("symbol") or ""),
+                    side=str(row.get("side") or ""),
+                    filled_qty=delta_to_protect,
+                    avg_price=cumulative_avg,
+                    tp_price=float(row.get("tp_price") or 0.0),
+                    sl_price=float(row.get("sl_price") or 0.0),
+                    market_type=market_type,
+                    exchange_config=exchange_config,
+                    leverage=float(row.get("leverage") or 1.0),
+                    margin_mode=margin_mode,
+                    client_order_id=f"qdsync{trade_id}",
+                )
+                if protection_result:
+                    prior = metadata.get("native_protection")
+                    metadata["native_protection"] = (
+                        list(prior) if isinstance(prior, list) else []
+                    ) + protection_result
+                    metadata["protected_filled_qty"] = cumulative_filled
+                    metadata["native_protection_error"] = ""
+                    metadata_changed = True
+            except Exception as exc:
+                protection_error = str(exc)
+                metadata["native_protection_error"] = protection_error
+
+        requested_qty = max(0.0, float(metadata.get("requested_base_qty") or 0.0))
+        status = quick_order_status(
+            requested_qty=requested_qty,
+            filled_qty=cumulative_filled,
+            exchange_status=str(enrich.get("status") or ""),
+        )
+        metadata["exchange_status"] = str(enrich.get("status") or "")
+        metadata["last_reconciled_at"] = int(time.time())
+        stored_raw["_quick_trade"] = metadata
+        avg_to_store = cumulative_avg or float(row.get("avg_fill_price") or 0.0)
+        fee_to_store = max(float(row.get("commission") or 0.0), float(enrich.get("fee") or 0.0))
+        fee_ccy = str(enrich.get("fee_ccy") or row.get("commission_ccy") or "").strip().upper()
+        from app.services.live_trading.fee_quote import fee_to_quote
+        fee_quote = fee_to_quote(
+            client,
+            symbol=str(row.get("symbol") or ""),
+            fee=fee_to_store,
+            fee_ccy=fee_ccy,
+            fill_price=avg_to_store,
+        )
+        if fee_quote is None and row.get("commission_quote") is not None:
+            fee_quote = float(row.get("commission_quote") or 0.0)
+        error_msg = protection_error or str(row.get("error_msg") or "")
+
+        if (
+            cumulative_filled <= previous_filled + ALPACA_FILL_DELTA_EPSILON
+            and status == str(row.get("status") or "")
+            and not protection_error
+            and not metadata_changed
+        ):
+            return
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                UPDATE qd_quick_trades
+                SET status = %s,
+                    filled_amount = %s,
+                    avg_fill_price = %s,
+                    commission = %s,
+                    commission_ccy = %s,
+                    commission_quote = %s,
+                    error_msg = %s,
+                    raw_result = %s
+                WHERE id = %s
+                  AND status IN ('submitted', 'partially_filled')
+                """,
+                (
+                    status,
+                    cumulative_filled,
+                    avg_to_store,
+                    fee_to_store,
+                    fee_ccy,
+                    fee_quote,
+                    error_msg,
+                    json.dumps(stored_raw, ensure_ascii=False),
+                    trade_id,
+                ),
+            )
+            db.commit()
+            cur.close()
+
     def _maybe_sync_positions(self) -> None:
         if not self._position_sync_enabled:
             return
@@ -135,706 +415,800 @@ class PendingOrderWorker:
         self._last_position_sync_ts = now
         try:
             self._sync_positions_best_effort()
+            from app.services.live_trading.funding_reconciliation import sync_running_strategy_funding
+            sync_running_strategy_funding()
+            from app.services.live_trading.alpaca_activity_reconciliation import sync_running_alpaca_activities
+            sync_running_alpaca_activities()
         except Exception as e:
             logger.debug(f"position sync skipped/failed: {e}")
 
-    def _sync_positions_best_effort(self, target_strategy_id: Optional[int] = None) -> None:
-        """
-        Best-effort reconciliation:
-        - If exchange position is flat, delete local row from qd_strategy_positions.
-        - If exchange position size differs, update local size (optional best-effort).
-
-        This prevents "ghost positions" when positions are closed externally on the exchange.
-        """
-        # 1) Load local positions (filtered if target_strategy_id provided)
-        logger.debug(f"[PositionSync] Entering _sync_positions_best_effort for target={target_strategy_id}")
-        with get_db_connection() as db:
-            cur = db.cursor()
-            if target_strategy_id:
-                cur.execute(
-                    "SELECT id, strategy_id, symbol, side, size, entry_price FROM qd_strategy_positions WHERE strategy_id = %s ORDER BY updated_at DESC", 
-                    (int(target_strategy_id),)
+    def _sync_alpaca_sent_orders(self, limit: int = 50) -> None:
+        rows = self._fetch_alpaca_sent_orders(limit=limit)
+        for row in rows:
+            try:
+                self._sync_one_alpaca_sent_order(row)
+            except Exception as e:
+                logger.warning(
+                    "Alpaca fill sync failed: pending_id=%s err=%s",
+                    row.get("id"),
+                    e,
                 )
-            else:
-                cur.execute("SELECT id, strategy_id, symbol, side, size, entry_price FROM qd_strategy_positions ORDER BY updated_at DESC")
-            rows = cur.fetchall() or []
-            cur.close()
 
-        # [Defect Fix] Removed early return to allow syncing active strategies even if local DB is empty.
-        # if not rows and not target_strategy_id:
-        #    return
+    def _fetch_alpaca_sent_orders(self, limit: int = 50) -> List[Dict[str, Any]]:
+        try:
+            try:
+                stale_sec = int(self._stale_processing_sec or 0)
+            except Exception:
+                stale_sec = 0
+            if stale_sec > 0:
+                with get_db_connection() as db:
+                    cur = db.cursor()
+                    cur.execute(
+                        """
+                        UPDATE pending_orders
+                        SET status = 'sent',
+                            dispatch_note = 'alpaca_fill_sync:requeued_stale_sync',
+                            updated_at = NOW()
+                        WHERE status = 'syncing'
+                          AND LOWER(COALESCE(exchange_id, '')) = 'alpaca'
+                          AND updated_at < NOW() - (%s * INTERVAL '1 second')
+                        """,
+                        (stale_sec,),
+                    )
+                    db.commit()
+                    cur.close()
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    """
+                    SELECT *
+                    FROM pending_orders
+                    WHERE status = 'sent'
+                      AND LOWER(COALESCE(exchange_id, '')) = 'alpaca'
+                      AND COALESCE(exchange_order_id, '') <> ''
+                    ORDER BY sent_at ASC NULLS FIRST, id ASC
+                    LIMIT %s
+                    """,
+                    (int(limit),),
+                )
+                rows = cur.fetchall() or []
+                cur.close()
+            return rows
+        except Exception as e:
+            logger.warning("fetch_alpaca_sent_orders failed: %s", e)
+            return []
 
-        # Group by strategy_id for efficient exchange queries.
-        sid_to_rows: Dict[int, List[Dict[str, Any]]] = {}
-        for r in rows:
-            sid = int(r.get("strategy_id") or 0)
-            if sid <= 0:
-                continue
-            sid_to_rows.setdefault(sid, []).append(r)
-        
-        # If targeted sync but no local rows found, we assume user might have opened position externally 
-        # but DB is empty. However, without knowing *which* symbol to check, we can't easily auto-discover 
-        # unless we fetch ALL positions from exchange for that strategy.
-        # But `load_strategy_configs(sid)` gives us the exchange keys. 
-        # So if target_strategy_id is set but `sid_to_rows` is empty, we SHOULD explicitly add it to `sid_to_rows`
-        # so logic below enters and calls `client.get_positions()`.
-        if target_strategy_id and target_strategy_id not in sid_to_rows:
-             sid_to_rows[target_strategy_id] = []
-
-        # [Log Fix] Load all ACTIVE LIVE strategies to ensure we sync/log them even if local DB is empty.
-        # Otherwise, if we have no local positions, we would silently skip the exchange check.
+    def _claim_alpaca_sent_order(self, order_id: int) -> Optional[Dict[str, Any]]:
+        """Atomically claim one Alpaca sent order for fill sync."""
+        if int(order_id or 0) <= 0:
+            return None
         try:
             with get_db_connection() as db:
                 cur = db.cursor()
-                # Fetch all strategies configured for LIVE execution
-                cur.execute("SELECT id FROM qd_strategies_trading WHERE status = 'running' AND execution_mode = 'live'")
-                active_rows = cur.fetchall() or []
+                cur.execute(
+                    """
+                    UPDATE pending_orders
+                    SET status = 'syncing',
+                        dispatch_note = 'alpaca_fill_sync:syncing',
+                        updated_at = NOW()
+                    WHERE id = %s
+                      AND status = 'sent'
+                      AND LOWER(COALESCE(exchange_id, '')) = 'alpaca'
+                      AND COALESCE(exchange_order_id, '') <> ''
+                    RETURNING *
+                    """,
+                    (int(order_id),),
+                )
+                row = cur.fetchone()
+                db.commit()
                 cur.close()
-            
-            logger.debug(f"[PositionSync] Found {len(active_rows)} active live strategies in DB.")
-            for _ar in active_rows:
-                _sid = int(_ar.get("id") or 0)
-                if _sid > 0 and _sid not in sid_to_rows:
-                    if target_strategy_id and target_strategy_id != _sid:
-                        continue
-                    sid_to_rows[_sid] = []
+            return row if isinstance(row, dict) else None
         except Exception as e:
-            logger.error(f"Failed to load active strategies for sync: {e}", exc_info=True)
+            logger.warning("claim_alpaca_sent_order failed: pending_id=%s err=%s", order_id, e)
+            return None
 
-        # 2) Reconcile per strategy
-        for sid, plist in sid_to_rows.items():
-            if target_strategy_id and sid != target_strategy_id:
+    def _sync_one_alpaca_sent_order(self, row: Dict[str, Any]) -> None:
+        order_id = int(row.get("id") or 0)
+        if order_id <= 0:
+            return
+        claimed = self._claim_alpaca_sent_order(order_id)
+        if not claimed:
+            return
+        row = claimed
+        exchange_order_id = str(row.get("exchange_order_id") or "").strip()
+        if not exchange_order_id:
+            return
+
+        payload = {}
+        payload_json = row.get("payload_json") or ""
+        if isinstance(payload_json, str) and payload_json.strip():
+            try:
+                payload = json.loads(payload_json) or {}
+            except Exception:
+                payload = {}
+
+        strategy_id = int(payload.get("strategy_id") or row.get("strategy_id") or 0)
+        if strategy_id <= 0:
+            return
+
+        sc = load_strategy_configs(strategy_id)
+        exchange_config = resolve_exchange_config(sc.get("exchange_config") or {}, user_id=int(sc.get("user_id") or 1))
+        if str(exchange_config.get("exchange_id") or "").strip().lower() != "alpaca":
+            return
+
+        try:
+            client = create_client(exchange_config)
+        except Exception as e:
+            logger.warning("Alpaca fill sync create_client failed: pending_id=%s err=%s", order_id, e)
+            return
+
+        global AlpacaClient
+        if AlpacaClient is None:
+            try:
+                from app.services.alpaca_trading import AlpacaClient as _AlpacaClient
+                AlpacaClient = _AlpacaClient
+            except Exception:
+                AlpacaClient = None
+        if AlpacaClient is None or not isinstance(client, AlpacaClient):
+            return
+
+        result = client.get_order_status(exchange_order_id)
+        status = str(result.status or "").strip().lower()
+        cumulative_filled = float(result.filled or 0.0)
+        cumulative_avg = float(result.avg_price or 0.0)
+        previous_filled = float(row.get("filled") or 0.0)
+        previous_avg = float(row.get("avg_price") or 0.0)
+        raw_json = json.dumps(result.raw or {}, ensure_ascii=False)
+        cumulative_commission, commission_ccy = _commission_snapshot(result.raw)
+        commission_delta = max(0.0, cumulative_commission - _previous_commission(row))
+
+        delta = cumulative_filled - previous_filled
+        if delta > ALPACA_FILL_DELTA_EPSILON and cumulative_avg > 0:
+            delta_avg = cumulative_avg
+            if previous_filled > 0 and previous_avg > 0:
+                delta_notional = cumulative_filled * cumulative_avg - previous_filled * previous_avg
+                if delta_notional > 0:
+                    delta_avg = delta_notional / delta
+
+            signal_type = payload.get("signal_type") or row.get("signal_type")
+            symbol = payload.get("symbol") or row.get("symbol")
+            market_category = str(
+                sc.get("market_category")
+                or (sc.get("trading_config") or {}).get("market_category")
+                or "USStock"
+            )
+            market_type_for_client = "crypto" if market_category.lower() in ("crypto", "cryptocurrency") else "USStock"
+            from app.services.live_trading.fee_quote import fee_to_quote
+            commission_quote = fee_to_quote(
+                client,
+                symbol=str(symbol or ""),
+                fee=commission_delta,
+                fee_ccy=commission_ccy,
+                fill_price=delta_avg,
+            )
+            profit, _matched_entry = persist_strategy_fill(
+                strategy_id=strategy_id,
+                symbol=str(symbol or ""),
+                signal_type=str(signal_type or ""),
+                filled=float(delta),
+                avg_price=float(delta_avg),
+                exchange_config=exchange_config,
+                market_type=market_type_for_client,
+                order_id=order_id,
+                fill_source="worker_alpaca_fill_sync",
+                commission=commission_delta,
+                commission_ccy=commission_ccy,
+                commission_quote=commission_quote,
+                close_reason=trade_close_reason_from_payload(payload, str(signal_type or "")),
+                strategy_run_id=int(payload.get("strategy_run_id") or row.get("strategy_run_id") or 0),
+                order_intent_id=int(payload.get("order_intent_id") or row.get("order_intent_id") or 0),
+                exchange_id="alpaca",
+                exchange_order_id=str(exchange_order_id or ""),
+                raw_fill=result.raw or {},
+            )
+            _pstr = f", profit={profit:.4f}" if profit is not None else ""
+            append_strategy_log(
+                strategy_id,
+                "trade",
+                f"Alpaca fill synced: {signal_type} {symbol} filled={delta:.6f} @ {delta_avg:.6f}{_pstr}",
+            )
+
+        final_statuses = {"filled", "canceled", "cancelled", "rejected", "expired"}
+        new_status = "sent"
+        if status == "filled":
+            new_status = "filled"
+        elif status in ("canceled", "cancelled"):
+            new_status = "cancelled"
+        elif status in ("rejected", "expired"):
+            new_status = "failed"
+
+        self._update_alpaca_sent_order_snapshot(
+            order_id=order_id,
+            status=new_status,
+            exchange_status=status,
+            filled=cumulative_filled,
+            avg_price=cumulative_avg,
+            exchange_response_json=raw_json,
+            final=status in final_statuses,
+        )
+
+    def _update_alpaca_sent_order_snapshot(
+        self,
+        *,
+        order_id: int,
+        status: str,
+        exchange_status: str,
+        filled: float,
+        avg_price: float,
+        exchange_response_json: str,
+        final: bool,
+    ) -> None:
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                UPDATE pending_orders
+                SET status = %s,
+                    last_error = CASE WHEN %s = 'failed' THEN %s ELSE '' END,
+                    dispatch_note = %s,
+                    filled = %s,
+                    avg_price = %s,
+                    exchange_response_json = %s,
+                    executed_at = CASE WHEN %s THEN NOW() ELSE executed_at END,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (
+                    str(status or "sent"),
+                    str(status or "sent"),
+                    str(exchange_status or ""),
+                    f"alpaca_fill_sync:{exchange_status or 'unknown'}",
+                    float(filled or 0.0),
+                    float(avg_price or 0.0),
+                    str(exchange_response_json or ""),
+                    bool(final and float(filled or 0.0) > 0),
+                    int(order_id),
+                ),
+            )
+            cur.execute(
+                """
+                UPDATE strategy_order_intents soi
+                SET status = CASE
+                        WHEN %s = 'filled' THEN 'filled'
+                        WHEN %s = 'failed' THEN 'rejected'
+                        WHEN %s = 'cancelled' THEN 'cancelled'
+                        WHEN %s > 0 THEN 'partially_filled'
+                        ELSE 'submitted'
+                    END,
+                    exchange_order_id = COALESCE(NULLIF(po.exchange_order_id, ''), soi.exchange_order_id),
+                    updated_at = NOW()
+                FROM pending_orders po
+                WHERE po.id = %s
+                  AND po.order_intent_id = soi.id
+                """,
+                (
+                    str(status or "sent"),
+                    str(status or "sent"),
+                    str(status or "sent"),
+                    float(filled or 0.0),
+                    int(order_id),
+                ),
+            )
+            db.commit()
+            cur.close()
+
+    def _sync_live_sent_orders(self, limit: int = 50) -> None:
+        """Reconcile submitted crypto orders, including durable resting limits."""
+        rows = self._fetch_live_sent_orders(limit=limit)
+        for row in rows:
+            if not self._should_rest_reconcile(row):
                 continue
             try:
-                sc = load_strategy_configs(int(sid))
-                exec_mode = (sc.get("execution_mode") or "").strip().lower()
-                # 修改：即使signal模式，如果指定了target_strategy_id（策略启动时调用），也要同步
-                # 这样可以清理用户在交易所手动平仓但数据库记录还在的"幽灵持仓"
-                if exec_mode != "live" and not target_strategy_id:
-                    logger.debug(f"[PositionSync] Strategy {sid} skipped: execution_mode='{exec_mode}' (needs 'live' or explicit target)")
-                    continue
-                sync_user_id = int(sc.get("user_id") or 1)
-                exchange_config = resolve_exchange_config(sc.get("exchange_config") or {}, user_id=sync_user_id)
-                safe_cfg = safe_exchange_config_for_log(exchange_config)
-                
-                # 检查 exchange_id 是否有效，如果为空或无效则跳过同步（signal模式可能没有配置交易所）
-                exchange_id = str(exchange_config.get("exchange_id") or "").strip().lower()
-                if not exchange_id:
-                    logger.debug(f"[PositionSync] Strategy {sid} skipped: exchange_id is empty (signal mode or no exchange config)")
-                    continue
-                
-                market_type = (sc.get("market_type") or exchange_config.get("market_type") or "swap")
-                market_type = str(market_type or "swap").strip().lower()
-                if market_type in ("futures", "future", "perp", "perpetual"):
-                    market_type = "swap"
-                
-                # Get strategy's trading symbol(s) to filter positions
-                # Only sync positions for symbols that this strategy actually trades
-                strategy_symbol = (sc.get("symbol") or "").strip()
-                trading_config = sc.get("trading_config") or {}
-                symbol_list = trading_config.get("symbol_list") or []
-                # Normalize symbol list: convert to set for fast lookup
-                allowed_symbols = set()
-                if strategy_symbol:
-                    allowed_symbols.add(strategy_symbol.upper())
-                for sym in symbol_list:
-                    if sym and isinstance(sym, str):
-                        allowed_symbols.add(sym.strip().upper())
+                self._sync_one_live_sent_order(row)
+            except Exception as exc:
+                logger.warning(
+                    "Live fill sync failed: pending_id=%s exchange=%s err=%s",
+                    row.get("id"),
+                    row.get("exchange_id"),
+                    exc,
+                )
 
-                # Lazy import MT5 / IBKR / Alpaca clients here so the elif chain
-                # below can rely on isinstance() checks without paying the import
-                # cost on systems that don't ship those broker libs.
-                global MT5Client
-                if MT5Client is None:
-                    try:
-                        from app.services.mt5_trading import MT5Client as _MT5Client
-                        MT5Client = _MT5Client
-                    except ImportError:
-                        pass
+    def _should_rest_reconcile(self, row: Dict[str, Any]) -> bool:
+        exchange_id = str(row.get("exchange_id") or "").lower()
+        credential_id = int(row.get("credential_id") or 0)
+        market_type = str(row.get("market_type") or "").lower()
+        key = (exchange_id, credential_id, market_type)
+        with self._lock:
+            catchup = key in self._exchange_catchups or (exchange_id, credential_id, "all") in self._exchange_catchups
+            if catchup:
+                self._exchange_catchups.discard(key)
+                self._exchange_catchups.discard((exchange_id, credential_id, "all"))
+        try:
+            from app.startup import get_execution_stream_supervisor
 
-                global IBKRClient
-                if IBKRClient is None:
-                    try:
-                        from app.services.ibkr_trading import IBKRClient as _IBKRClient
-                        IBKRClient = _IBKRClient
-                    except ImportError:
-                        pass
+            healthy = get_execution_stream_supervisor().is_healthy(
+                exchange_id=exchange_id,
+                credential_id=credential_id,
+                market_type=market_type,
+            )
+        except Exception:
+            healthy = False
+        if not healthy or catchup:
+            return True
+        now = time.monotonic()
+        last = self._last_stream_audit.get(key, 0.0)
+        if now - last >= self._stream_audit_sec:
+            self._last_stream_audit[key] = now
+            return True
+        return False
 
-                global AlpacaClient
-                if AlpacaClient is None:
-                    try:
-                        from app.services.alpaca_trading import AlpacaClient as _AlpacaClient
-                        AlpacaClient = _AlpacaClient
-                    except ImportError:
-                        pass
-
-                # 尝试创建客户端，如果失败则跳过（可能是配置错误）
-                try:
-                    client = create_client(exchange_config, market_type=market_type)
-                except Exception as e:
-                    logger.debug(f"[PositionSync] Strategy {sid} skipped: failed to create client (exchange_id={exchange_id}): {e}")
-                    continue
-                
-                # Build an "exchange snapshot" per symbol+side
-                exch_size: Dict[str, Dict[str, float]] = {}  # {symbol: {long: size, short: size}}
-                exch_entry_price: Dict[str, Dict[str, float]] = {} # {symbol: {long: px, short: px}}
-
-                if isinstance(client, BinanceFuturesClient) and market_type == "swap":
-                    try:
-                        all_pos = client.get_positions() or []
-                    except Exception as e:
-                        msg = str(e)
-                        m = msg.lower()
-                        # Fatal auth/config errors should auto-stop the strategy to avoid endless spam.
-                        # Typical Binance response: HTTP 401 {"code":-2015,"msg":"Invalid API-key, IP, or permissions for action"}
-                        is_fatal_auth = (
-                            "binance http 401" in m
-                            or "invalid api-key" in m
-                            or "invalid api key" in m
-                            or "permissions for action" in m
-                            or '"code":-2015' in m
-                            or "-2015" in m
-                            or "unauthorized" in m
-                            or "forbidden" in m
-                            or "signature" in m
-                        )
-                        if is_fatal_auth:
-                            logger.error(f"[PositionSync] Strategy {sid} fatal auth error; auto-stopping. error={msg}")
-                            try:
-                                from app.utils.strategy_runtime_logs import append_strategy_log
-                                append_strategy_log(int(sid), "error", f"Auto-stopped: Binance auth failed: {msg}")
-                            except Exception:
-                                pass
-                            try:
-                                with get_db_connection() as db:
-                                    cur = db.cursor()
-                                    cur.execute(
-                                        "UPDATE qd_strategies_trading SET status = 'stopped' WHERE id = %s AND status = 'running'",
-                                        (int(sid),),
-                                    )
-                                    db.commit()
-                                    cur.close()
-                            except Exception:
-                                pass
-                            continue
-                        logger.error(f"[PositionSync] Strategy {sid} get_positions failed: {msg}", exc_info=True)
-                        continue
-                    # Handle dict response if needed (wrapper)
-                    if isinstance(all_pos, dict) and "raw" in all_pos:
-                         all_pos = all_pos["raw"]
-                    
-                    if isinstance(all_pos, list):
-                        for p in all_pos:
-                            sym = str(p.get("symbol") or "").strip().upper()
-                            try:
-                                amt = float(p.get("positionAmt") or 0.0)
-                                ep = float(p.get("entryPrice") or 0.0)
-                            except Exception:
-                                amt = 0.0
-                                ep = 0.0
-                            if not sym or abs(amt) <= 0:
-                                continue
-                            # Map to our symbol format: BTCUSDT -> BTC/USDT (best-effort)
-                            hb_sym = sym
-                            if hb_sym.endswith("USDT") and len(hb_sym) > 4 and "/" not in hb_sym:
-                                hb_sym = f"{hb_sym[:-4]}/USDT"
-                            side = "long" if amt > 0 else "short"
-                            exch_size.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = abs(float(amt))
-                            exch_entry_price.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = abs(float(ep))
-
-                elif isinstance(client, OkxClient) and market_type == "swap":
-                    try:
-                        resp = client.get_positions()
-                    except Exception as e:
-                        # Fatal auth/config errors should auto-stop the strategy to avoid endless spam.
-                        # Typical OKX response: HTTP 401 {"msg":"Invalid OK-ACCESS-KEY","code":"50111"}
-                        msg = str(e)
-                        m = msg.lower()
-                        is_fatal_auth = (
-                            "okx http 401" in m
-                            or "invalid ok-access-key" in m
-                            or '"code":"50111"' in m
-                            or "50111" in m
-                            or "invalid api" in m
-                            or "unauthorized" in m
-                            or "authentication" in m
-                        )
-                        if is_fatal_auth:
-                            logger.error(f"[PositionSync] Strategy {sid} fatal auth error; auto-stopping. error={msg}")
-                            try:
-                                from app.utils.strategy_runtime_logs import append_strategy_log
-                                append_strategy_log(int(sid), "error", f"Auto-stopped: OKX auth failed: {msg}")
-                            except Exception:
-                                pass
-                            try:
-                                with get_db_connection() as db:
-                                    cur = db.cursor()
-                                    cur.execute(
-                                        "UPDATE qd_strategies_trading SET status = 'stopped' WHERE id = %s AND status = 'running'",
-                                        (int(sid),),
-                                    )
-                                    db.commit()
-                                    cur.close()
-                            except Exception:
-                                pass
-                            continue
-                        # Non-fatal: keep syncing other strategies, but don't crash the worker loop.
-                        logger.error(f"[PositionSync] Strategy {sid} get_positions failed: {msg}", exc_info=True)
-                        continue
-                    data = (resp.get("data") or []) if isinstance(resp, dict) else []
-                    if isinstance(data, list):
-                        for p in data:
-                            inst_id = str(p.get("instId") or "")
-                            pos_side = str(p.get("posSide") or "").lower()
-                            try:
-                                pos = float(p.get("pos") or 0.0)
-                            except Exception:
-                                pos = 0.0
-                            if not inst_id or abs(pos) <= 0:
-                                continue
-                            # instId: BTC-USDT-SWAP -> BTC/USDT
-                            hb_sym = inst_id.replace("-SWAP", "").replace("-", "/")
-                            side = "long" if pos_side == "long" else ("short" if pos_side == "short" else ("long" if pos > 0 else "short"))
-                            # IMPORTANT: OKX swap positions `pos` is in contracts, but our system uses base-asset quantity.
-                            # Convert contracts -> base using ctVal when available.
-                            qty_base = abs(float(pos))
-                            try:
-                                inst = client.get_instrument(inst_type="SWAP", inst_id=inst_id) or {}
-                                ct_val = float(inst.get("ctVal") or 0.0)
-                                if ct_val > 0:
-                                    qty_base = qty_base * ct_val
-                            except Exception:
-                                pass
-                            exch_size.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = float(qty_base)
-                            
-                            # Extract entry price from OKX position data
-                            # OKX API returns avgPx (average price) or avgPxEp (average price in equity) for positions
-                            try:
-                                # Try avgPx first (average entry price)
-                                avg_px = p.get("avgPx")
-                                if avg_px:
-                                    entry_price = float(avg_px)
-                                else:
-                                    # Fallback to avgPxEp (average price in equity)
-                                    avg_px_ep = p.get("avgPxEp")
-                                    if avg_px_ep:
-                                        entry_price = float(avg_px_ep)
-                                    else:
-                                        # Fallback to last price if available
-                                        last_px = p.get("last")
-                                        entry_price = float(last_px) if last_px else 0.0
-                                
-                                if entry_price > 0:
-                                    exch_entry_price.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = entry_price
-                                    logger.debug(f"[PositionSync] OKX {hb_sym} {side}: entry_price={entry_price} from avgPx={p.get('avgPx')} or avgPxEp={p.get('avgPxEp')}")
-                                else:
-                                    logger.warning(f"[PositionSync] OKX {hb_sym} {side}: Could not extract entry price from position data: {p}")
-                            except Exception as e:
-                                logger.warning(f"[PositionSync] Failed to extract entry price for OKX {hb_sym} {side}: {e}")
-                                # Don't set entry_price, will remain 0.0
-
-                elif isinstance(client, BitgetMixClient) and market_type == "swap":
-                    product_type = str(exchange_config.get("product_type") or exchange_config.get("productType") or "USDT-FUTURES")
-                    resp = client.get_positions(product_type=product_type)
-                    data = resp.get("data") if isinstance(resp, dict) else None
-                    if isinstance(data, list):
-                        for p in data:
-                            sym = str(p.get("symbol") or "")
-                            hold_side = str(p.get("holdSide") or "").lower()
-                            try:
-                                total = float(p.get("total") or 0.0)
-                            except Exception:
-                                total = 0.0
-                            if not sym or abs(total) <= 0:
-                                continue
-                            hb_sym = sym.upper()
-                            if hb_sym.endswith("USDT") and len(hb_sym) > 4 and "/" not in hb_sym:
-                                hb_sym = f"{hb_sym[:-4]}/USDT"
-                            side = "long" if hold_side == "long" else "short"
-                            exch_size.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = abs(float(total))
-                            try:
-                                ep = float(p.get("openPriceAvg") or p.get("averageOpenPrice") or 0.0)
-                                if ep > 0:
-                                    exch_entry_price.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = ep
-                            except Exception:
-                                pass
-
-                elif isinstance(client, BybitClient) and market_type == "swap":
-                    # Bybit v5 requires symbol or settleCoin — use USDT for full linear book
-                    resp = client.get_positions(settle_coin="USDT")
-                    lst = (((resp.get("result") or {}).get("list")) if isinstance(resp, dict) else None) or []
-                    if isinstance(lst, list):
-                        for p in lst:
-                            if not isinstance(p, dict):
-                                continue
-                            sym = str(p.get("symbol") or "").strip().upper()
-                            side0 = str(p.get("side") or "").strip().lower()  # Buy/Sell
-                            try:
-                                sz = float(p.get("size") or 0.0)
-                            except Exception:
-                                sz = 0.0
-                            if not sym or abs(sz) <= 0:
-                                continue
-                            hb_sym = sym
-                            if hb_sym.endswith("USDT") and len(hb_sym) > 4 and "/" not in hb_sym:
-                                hb_sym = f"{hb_sym[:-4]}/USDT"
-                            side = "long" if side0 == "buy" else ("short" if side0 == "sell" else ("long" if sz > 0 else "short"))
-                            exch_size.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = abs(float(sz))
-                            try:
-                                ep = float(p.get("avgPrice") or p.get("entryPrice") or 0.0)
-                                if ep > 0:
-                                    exch_entry_price.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = ep
-                            except Exception:
-                                pass
-
-                elif isinstance(client, GateUsdtFuturesClient) and market_type == "swap":
-                    resp = client.get_positions()
-                    items = resp if isinstance(resp, list) else []
-                    if isinstance(items, list):
-                        for p in items:
-                            if not isinstance(p, dict):
-                                continue
-                            contract = str(p.get("contract") or "").strip()
-                            try:
-                                sz_ct = float(p.get("size") or 0.0)  # contracts, signed
-                            except Exception:
-                                sz_ct = 0.0
-                            if not contract or abs(sz_ct) <= 0:
-                                continue
-                            hb_sym = contract.replace("_", "/")
-                            side = "long" if sz_ct > 0 else "short"
-                            # Convert contracts -> base using quanto_multiplier.
-                            qty_base = abs(sz_ct)
-                            try:
-                                meta = client.get_contract(contract=contract) or {}
-                                qm = float(meta.get("quanto_multiplier") or meta.get("contract_size") or 0.0)
-                                if qm > 0:
-                                    qty_base = qty_base * qm
-                            except Exception:
-                                pass
-                            exch_size.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = float(qty_base)
-                            try:
-                                ep = float(p.get("entry_price") or p.get("open_price") or 0.0)
-                                if ep > 0:
-                                    exch_entry_price.setdefault(hb_sym, {"long": 0.0, "short": 0.0})[side] = ep
-                            except Exception:
-                                pass
-
-                elif isinstance(client, KucoinFuturesClient) and market_type == "swap":
-                    resp = client.get_positions()
-                    data = (resp.get("data") if isinstance(resp, dict) else None) or []
-                    if isinstance(data, list):
-                        for p in data:
-                            if not isinstance(p, dict):
-                                continue
-                            sym = str(p.get("symbol") or "").strip()
-                            try:
-                                qty_ct = float(p.get("currentQty") or p.get("quantity") or 0.0)
-                            except Exception:
-                                qty_ct = 0.0
-                            if not sym or abs(qty_ct) <= 0:
-                                continue
-                            side = "long" if qty_ct > 0 else "short"
-                            # Convert contracts -> base using multiplier.
-                            qty_base = abs(qty_ct)
-                            try:
-                                meta = client.get_contract(symbol=sym) or {}
-                                mult = float(meta.get("multiplier") or meta.get("lotSize") or 0.0)
-                                if mult > 0:
-                                    qty_base = qty_base * mult
-                            except Exception:
-                                pass
-                            exch_size.setdefault(sym, {"long": 0.0, "short": 0.0})[side] = float(qty_base)
-                            try:
-                                ep = float(p.get("avgEntryPrice") or p.get("realLeverage") and float(p.get("posCost") or 0) / max(abs(qty_ct), 1e-12) or 0.0)
-                                if ep > 0:
-                                    exch_entry_price.setdefault(sym, {"long": 0.0, "short": 0.0})[side] = ep
-                            except Exception:
-                                pass
-
-                elif isinstance(client, KrakenFuturesClient) and market_type == "swap":
-                    resp = client.get_open_positions()
-                    positions = (resp.get("openPositions") if isinstance(resp, dict) else None) or (resp.get("open_positions") if isinstance(resp, dict) else None) or []
-                    if isinstance(positions, list):
-                        for p in positions:
-                            if not isinstance(p, dict):
-                                continue
-                            sym = str(p.get("symbol") or p.get("instrument") or "").strip()
-                            try:
-                                sz = float(p.get("size") or p.get("positionSize") or 0.0)
-                            except Exception:
-                                sz = 0.0
-                            if not sym or abs(sz) <= 0:
-                                continue
-                            side = "long" if sz > 0 else "short"
-                            exch_size.setdefault(sym, {"long": 0.0, "short": 0.0})[side] = abs(float(sz))
-                            try:
-                                ep = float(p.get("price") or p.get("avgPrice") or 0.0)
-                                if ep > 0:
-                                    exch_entry_price.setdefault(sym, {"long": 0.0, "short": 0.0})[side] = ep
-                            except Exception:
-                                pass
-
-                elif MT5Client is not None and isinstance(client, MT5Client):
-                    # MT5 forex positions
-                    positions = client.get_positions()
-                    if isinstance(positions, list):
-                        for p in positions:
-                            if not isinstance(p, dict):
-                                continue
-                            sym = str(p.get("symbol") or "").strip()
-                            pos_type = str(p.get("type") or "").strip().lower()
-                            try:
-                                vol = float(p.get("volume") or 0.0)
-                            except Exception:
-                                vol = 0.0
-                            if not sym or vol <= 0:
-                                continue
-                            # MT5: type "buy" = long, "sell" = short
-                            side = "long" if pos_type == "buy" else "short"
-                            exch_size.setdefault(sym, {"long": 0.0, "short": 0.0})[side] = float(vol)
-                    # Continue to reconciliation logic below
-
-                elif IBKRClient is not None and isinstance(client, IBKRClient):
-                    # IBKR US-stock positions. `quantity` is signed: >0 = long, <0 = short.
-                    # We currently only enforce long-only entries (see _execute_ibkr_order),
-                    # but still mirror short rows so reconciliation does not orphan them
-                    # if the user had pre-existing inventory in TWS.
-                    try:
-                        positions = client.get_positions() or []
-                    except Exception as e:
-                        logger.error(f"[PositionSync] Strategy {sid} IBKR get_positions failed: {e}", exc_info=True)
-                        continue
-                    if isinstance(positions, list):
-                        for p in positions:
-                            if not isinstance(p, dict):
-                                continue
-                            sym = str(p.get("symbol") or p.get("ib_symbol") or "").strip()
-                            try:
-                                qty = float(p.get("quantity") or 0.0)
-                            except Exception:
-                                qty = 0.0
-                            try:
-                                avg = float(p.get("avgCost") or 0.0)
-                            except Exception:
-                                avg = 0.0
-                            if not sym or abs(qty) <= 0:
-                                continue
-                            side = "long" if qty > 0 else "short"
-                            exch_size.setdefault(sym, {"long": 0.0, "short": 0.0})[side] = abs(qty)
-                            if avg > 0:
-                                exch_entry_price.setdefault(sym, {"long": 0.0, "short": 0.0})[side] = avg
-                    # Continue to reconciliation logic below
-
-                elif AlpacaClient is not None and isinstance(client, AlpacaClient):
-                    # Alpaca positions cover both US stocks and crypto. The client
-                    # already returns a normalized `side` string ("long" / "short")
-                    # plus `quantity` and `avgCost`. Crypto symbols come through as
-                    # "BTC/USD" — same format the strategy stores, so no extra
-                    # normalization is needed here.
-                    try:
-                        positions = client.get_positions() or []
-                    except Exception as e:
-                        logger.error(f"[PositionSync] Strategy {sid} Alpaca get_positions failed: {e}", exc_info=True)
-                        continue
-                    if isinstance(positions, list):
-                        for p in positions:
-                            if not isinstance(p, dict):
-                                continue
-                            sym = str(p.get("symbol") or "").strip()
-                            try:
-                                qty = float(p.get("quantity") or 0.0)
-                            except Exception:
-                                qty = 0.0
-                            try:
-                                avg = float(p.get("avgCost") or 0.0)
-                            except Exception:
-                                avg = 0.0
-                            if not sym or abs(qty) <= 0:
-                                continue
-                            side_str = str(p.get("side") or "").strip().lower()
-                            if side_str not in ("long", "short"):
-                                side_str = "long" if qty > 0 else "short"
-                            exch_size.setdefault(sym, {"long": 0.0, "short": 0.0})[side_str] = abs(qty)
-                            if avg > 0:
-                                exch_entry_price.setdefault(sym, {"long": 0.0, "short": 0.0})[side_str] = avg
-                    # Continue to reconciliation logic below
-
-                else:
-                    # Spot reconciliation is optional; skip for now (keeps self-check low-risk).
-                    logger.debug(f"position sync: skip unsupported market/client: sid={sid}, cfg={safe_cfg}, market_type={market_type}, client={type(client)}")
-                    continue
-
-                # [DEBUG] Log all normalized exchange keys for inspection
-                logger.debug(f"[PositionSync] Strategy {sid} Exchange Keys: {list(exch_size.keys())}")
-
-                # [Log Optimization] Always log current positions every sync cycle (10s)
-                pos_summary_parts = []
-                for _sym, _sides in exch_size.items():
-                    for _side_key, _qty in _sides.items():
-                        if _qty > 0:
-                            _ep = exch_entry_price.get(_sym, {}).get(_side_key, 0.0)
-                            pos_summary_parts.append(f"{_sym} {_side_key} size={_qty} entry={_ep}")
-
-                if pos_summary_parts:
-                    logger.info(f"[PositionSync] Strategy {sid} ({safe_cfg.get('exchange_id', 'unknown')}) positions: {'; '.join(pos_summary_parts)}")
-                else:
-                    logger.info(f"[PositionSync] Strategy {sid} ({safe_cfg.get('exchange_id', 'unknown')}) has NO positions on exchange.")
-
-                # 3) Apply reconciliation to local rows.
-                to_delete_ids: List[int] = []
-                to_update: List[Dict[str, Any]] = []
-                eps = 1e-12
-
-                for r in plist:
-                    rid = int(r.get("id") or 0)
-                    sym = str(r.get("symbol") or "").strip()
-                    side = str(r.get("side") or "").strip().lower()
-                    if not rid or not sym or side not in ("long", "short"):
-                        continue
-                    try:
-                        local_size = float(r.get("size") or 0.0)
-                    except Exception:
-                        local_size = 0.0
-
-                    exch = exch_size.get(sym) or {}
-                    exch_qty = float(exch.get(side) or 0.0)
-
-                    # Lookup entry price
-                    exch_ep_map = exch_entry_price.get(sym) or {}
-                    exch_price = float(exch_ep_map.get(side) or 0.0)
-
-                    try:
-                        local_price = float(r.get("entry_price") or 0.0)
-                    except Exception:
-                        local_price = 0.0
-                    logger.debug(f"[PositionSync] Check ID={rid} {sym} {side}: local_sz={local_size} px={local_price}, exch_sz={exch_qty} px={exch_price}")
-
-                    if exch_qty <= eps:
-                        # Exchange is flat -> delete local position (self-heal).
-                        to_delete_ids.append(rid)
-                    else:
-                        # Update local size if it diverged materially (best-effort), OR if entry_price changed significantly (>0.5% diff)
-                        # or if local_price is 0 (first sync)
-                        price_diff_ratio = 0.0
-                        if local_price > 0:
-                            price_diff_ratio = abs(exch_price - local_price) / local_price
-                        else:
-                            price_diff_ratio = 1.0 if exch_price > 0 else 0.0
-
-                        if (local_size <= 0 or abs(exch_qty - local_size) / max(1.0, local_size) > 0.01) or (price_diff_ratio > 0.005):
-                            logger.info(f"[PositionSync] -> Flagged for UPDATE: {sym} (local_sz={local_size}->{exch_qty}, px={local_price}->{exch_price})")
-                            to_update.append({"id": rid, "size": exch_qty, "entry_price": exch_price})
-
-                # [New Feature] Detect positions that exist on exchange but not in local DB, and insert them.
-                # IMPORTANT: Only insert positions for symbols that this strategy actually trades
-                # This prevents syncing positions from quick trade or other sources
-                to_insert: List[Dict[str, Any]] = []
-                local_symbols_sides = {(str(r.get("symbol") or "").strip(), str(r.get("side") or "").strip().lower()) for r in plist}
-                
-                for _sym, _sides_map in exch_size.items():
-                    # Filter: only sync positions for symbols that this strategy trades
-                    # If strategy has no symbol configured, skip auto-insert to prevent syncing quick trade positions
-                    _sym_upper = _sym.strip().upper()
-                    if allowed_symbols and _sym_upper not in allowed_symbols:
-                        logger.debug(f"[PositionSync] Skipping {_sym}: not in strategy's symbol list (strategy trades: {allowed_symbols})")
-                        continue
-                    elif not allowed_symbols:
-                        # Strategy has no symbol configured - skip to prevent syncing unrelated positions
-                        logger.debug(f"[PositionSync] Skipping {_sym}: strategy has no symbol configured (preventing quick trade position sync)")
-                        continue
-                    
-                    for _side, _qty in _sides_map.items():
-                        if _qty > 1e-12 and (_sym, _side) not in local_symbols_sides:
-                            # Exchange has this position but local DB does not
-                            _ep = exch_entry_price.get(_sym, {}).get(_side, 0.0)
-                            to_insert.append({
-                                "strategy_id": sid,
-                                "symbol": _sym,
-                                "side": _side,
-                                "size": _qty,
-                                "entry_price": _ep
-                            })
-                            logger.info(f"[PositionSync] -> Flagged for INSERT: {_sym} {_side} size={_qty} entry={_ep}")
-
-                if not to_delete_ids and not to_update and not to_insert:
-                    continue
-
-                with get_db_connection() as db:
-                    cur = db.cursor()
-                    for rid in to_delete_ids:
-                        cur.execute("DELETE FROM qd_strategy_positions WHERE id = %s", (int(rid),))
-                    for u in to_update:
-                        cur.execute(
-                            "UPDATE qd_strategy_positions SET size = %s, entry_price = %s, updated_at = NOW() WHERE id = %s", 
-                            (float(u["size"]), float(u["entry_price"]), int(u["id"]))
-                        )
-                    for ins in to_insert:
-                        # Get user_id from strategy
-                        ins_user_id = 1
-                        try:
-                            cur.execute("SELECT user_id FROM qd_strategies_trading WHERE id = %s", (int(ins["strategy_id"]),))
-                            strategy_row = cur.fetchone()
-                            if strategy_row and strategy_row.get("user_id"):
-                                ins_user_id = int(strategy_row["user_id"])
-                        except Exception:
-                            pass
-                        cur.execute(
-                            """INSERT INTO qd_strategy_positions (user_id, strategy_id, symbol, side, size, entry_price, updated_at)
-                               VALUES (%s, %s, %s, %s, %s, %s, NOW())""",
-                            (ins_user_id, int(ins["strategy_id"]), str(ins["symbol"]), str(ins["side"]), float(ins["size"]), float(ins["entry_price"]))
-                        )
+    def _fetch_live_sent_orders(self, limit: int = 50) -> List[Dict[str, Any]]:
+        try:
+            stale_sec = max(0, int(self._stale_processing_sec or 0))
+            with get_db_connection() as db:
+                cur = db.cursor()
+                if stale_sec > 0:
+                    cur.execute(
+                        """
+                        UPDATE pending_orders
+                        SET status = 'sent',
+                            dispatch_note = 'live_fill_sync:requeued_stale_sync',
+                            updated_at = NOW()
+                        WHERE status = 'syncing'
+                          AND LOWER(COALESCE(exchange_id, '')) <> 'alpaca'
+                          AND updated_at < NOW() - (%s * INTERVAL '1 second')
+                        """,
+                        (stale_sec,),
+                    )
                     db.commit()
-                    cur.close()
-
-                if to_delete_ids:
-                    logger.debug(f"position sync: removed {len(to_delete_ids)} ghost positions for strategy_id={sid}")
-                if to_update:
-                    logger.debug(f"position sync: updated {len(to_update)} positions for strategy_id={sid}")
-                if to_insert:
-                    logger.debug(f"position sync: inserted {len(to_insert)} new positions for strategy_id={sid}")
-            except Exception as e:
-                # Any exchange auth/config/connectivity fatal errors should stop the strategy to avoid endless spam.
-                msg = str(e)
-                m = msg.lower()
-                is_fatal = any(tok in m for tok in (
-                    # Generic HTTP auth / permission failures
-                    " http 401",
-                    "unauthorized",
-                    "forbidden",
-                    "invalid api",
-                    "invalid api-key",
-                    "invalid api key",
-                    "invalid_key",
-                    "invalid key",
-                    "signature mismatch",
-                    "invalid_signature",
-                    "permission",
-                    # Common connection failures (IBKR/TWS, local gateways)
-                    "connection refused",
-                    "connect call failed",
-                    "errno 111",
-                ))
-                if is_fatal:
-                    logger.error(f"[PositionSync] Strategy {sid} fatal error; auto-stopping. error={msg}", exc_info=True)
-                    try:
-                        from app.utils.strategy_runtime_logs import append_strategy_log
-                        append_strategy_log(int(sid), "error", f"Auto-stopped: position sync fatal error: {msg}")
-                    except Exception:
-                        pass
-                    try:
-                        with get_db_connection() as db:
-                            cur = db.cursor()
-                            cur.execute(
-                                "UPDATE qd_strategies_trading SET status = 'stopped' WHERE id = %s AND status = 'running'",
-                                (int(sid),),
+                cur.execute(
+                    """
+                    SELECT *
+                    FROM pending_orders
+                    WHERE (
+                            status = 'sent'
+                            OR (
+                                status = 'filled'
+                                AND COALESCE(filled, 0) <= 0
+                                AND COALESCE(avg_price, 0) <= 0
                             )
-                            db.commit()
-                            cur.close()
-                    except Exception:
-                        pass
-                else:
-                    logger.error(f"position sync: strategy_id={sid} failed: {e}", exc_info=True)
+                            OR (
+                                status = 'filled'
+                                AND COALESCE(filled, 0) > 0
+                                AND (COALESCE(dispatch_note, '') NOT IN ('live_fee_sync:no_fee', 'live_fee_sync:retry') OR updated_at < NOW() - (%s * INTERVAL '1 second'))
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM qd_strategy_trades t
+                                    WHERE t.pending_order_id = pending_orders.id
+                                      AND COALESCE(t.commission_quote, 0) = 0
+                                )
+                            )
+                          )
+                      AND LOWER(COALESCE(exchange_id, '')) <> 'alpaca'
+                      AND COALESCE(exchange_id, '') <> ''
+                      AND COALESCE(exchange_order_id, '') <> ''
+                    ORDER BY sent_at ASC NULLS FIRST, id ASC
+                    LIMIT %s
+                    """,
+                    (int(self._fee_sync_retry_sec), int(limit)),
+                )
+                rows = cur.fetchall() or []
+                cur.close()
+            return rows
+        except Exception as exc:
+            logger.warning("fetch_live_sent_orders failed: %s", exc)
+            return []
+
+    def _claim_live_sent_order(self, order_id: int) -> Optional[Dict[str, Any]]:
+        if int(order_id or 0) <= 0:
+            return None
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                UPDATE pending_orders
+                SET status = 'syncing',
+                    dispatch_note = 'live_fill_sync:syncing',
+                    updated_at = NOW()
+                WHERE id = %s
+                  AND (
+                        status = 'sent'
+                        OR (
+                            status = 'filled'
+                            AND COALESCE(filled, 0) <= 0
+                            AND COALESCE(avg_price, 0) <= 0
+                        )
+                        OR (
+                            status = 'filled'
+                            AND COALESCE(filled, 0) > 0
+                            AND (COALESCE(dispatch_note, '') NOT IN ('live_fee_sync:no_fee', 'live_fee_sync:retry') OR updated_at < NOW() - (%s * INTERVAL '1 second'))
+                            AND EXISTS (
+                                SELECT 1
+                                FROM qd_strategy_trades t
+                                WHERE t.pending_order_id = pending_orders.id
+                                  AND COALESCE(t.commission_quote, 0) = 0
+                            )
+                        )
+                      )
+                  AND LOWER(COALESCE(exchange_id, '')) <> 'alpaca'
+                  AND COALESCE(exchange_order_id, '') <> ''
+                RETURNING *
+                """,
+                (int(order_id), int(self._fee_sync_retry_sec)),
+            )
+            row = cur.fetchone()
+            db.commit()
+            cur.close()
+        return row if isinstance(row, dict) else None
+
+    def _sync_one_live_sent_order(self, row: Dict[str, Any]) -> None:
+        order_id = int(row.get("id") or 0)
+        claimed = self._claim_live_sent_order(order_id)
+        if not claimed:
+            return
+        row = claimed
+        payload: Dict[str, Any] = {}
+        try:
+            payload = json.loads(str(row.get("payload_json") or "{}")) or {}
+        except Exception:
+            payload = {}
+
+        strategy_id = int(payload.get("strategy_id") or row.get("strategy_id") or 0)
+        symbol = str(payload.get("symbol") or row.get("symbol") or "").strip()
+        market_type = str(payload.get("market_type") or row.get("market_type") or "swap").strip().lower()
+        exchange_order_id = str(row.get("exchange_order_id") or "").strip()
+        exchange_id = str(row.get("exchange_id") or "").strip().lower()
+        if strategy_id <= 0 or not symbol or not exchange_order_id:
+            self._mark_failed(order_id=order_id, error="live_fill_sync_invalid_order_context")
+            return
+
+        sc = load_strategy_configs(strategy_id)
+        exchange_config = resolve_exchange_config(
+            sc.get("exchange_config") or {},
+            user_id=int(sc.get("user_id") or row.get("user_id") or 1),
+        )
+        try:
+            client = create_client(exchange_config, market_type=market_type)
+            sync_raw: Dict[str, Any] = {}
+            if exchange_id == "ibkr" and hasattr(client, "get_order_status"):
+                broker_result = client.get_order_status(exchange_order_id)
+                cumulative_filled = float(broker_result.filled or 0.0)
+                cumulative_avg = float(broker_result.avg_price or 0.0)
+                exchange_status = normalize_live_order_status(broker_result.status)
+                broker_raw = getattr(broker_result, "raw", {})
+                sync_raw = broker_raw if isinstance(broker_raw, dict) else {}
+            else:
+                cumulative_filled, cumulative_avg, exchange_status = query_grid_order_fill(
+                    client,
+                    symbol=symbol,
+                    market_type=market_type,
+                    exchange_order_id=exchange_order_id,
+                    client_order_id="",
+                    exchange_config=exchange_config,
+                )
+                if cumulative_filled > 0:
+                    try:
+                        sync_raw = wait_live_order_fill(
+                            client=client,
+                            symbol=symbol,
+                            order_id=exchange_order_id,
+                            client_order_id="",
+                            market_type=market_type,
+                            exchange_config=exchange_config,
+                            max_wait_sec=0.0,
+                            phase="reconcile",
+                        )
+                    except Exception as fee_exc:
+                        logger.debug(
+                            "Live fee reconciliation unavailable: pending_id=%s exchange=%s err=%s",
+                            order_id,
+                            exchange_id,
+                            fee_exc,
+                        )
+                        sync_raw = {}
+        except Exception as exc:
+            self._update_live_sent_order_snapshot(
+                order_id=order_id,
+                status="sent",
+                exchange_status="sync_error",
+                filled=float(row.get("filled") or 0.0),
+                avg_price=float(row.get("avg_price") or 0.0),
+                exchange_response_json=json.dumps({"error": str(exc)}, ensure_ascii=False),
+            )
+            return
+
+        cumulative_filled = max(0.0, float(cumulative_filled or 0.0))
+        cumulative_avg = max(0.0, float(cumulative_avg or 0.0))
+        exchange_status = str(exchange_status or "unknown").strip().lower()
+        previous_filled = max(0.0, float(row.get("filled") or 0.0))
+        previous_avg = max(0.0, float(row.get("avg_price") or 0.0))
+        tracked_previous_filled, tracked_previous_avg = tracked_fill_baseline(
+            row,
+            exchange_order_id=exchange_order_id,
+            previous_filled=previous_filled,
+            previous_avg=previous_avg,
+        )
+        delta = cumulative_filled - tracked_previous_filled
+        aggregate_filled = previous_filled
+        aggregate_avg = previous_avg
+        cumulative_fees = _fee_breakdown_snapshot(sync_raw)
+        previous_fees = _previous_fee_breakdown(row)
+        fee_deltas = incremental_fees(cumulative_fees, previous_fees)
+        commission_delta, commission_ccy = fee_storage_values(fee_deltas)
+
+        if delta > ALPACA_FILL_DELTA_EPSILON and cumulative_avg > 0:
+            delta_avg = cumulative_avg
+            if tracked_previous_filled > 0 and tracked_previous_avg > 0:
+                delta_notional = (
+                    cumulative_filled * cumulative_avg
+                    - tracked_previous_filled * tracked_previous_avg
+                )
+                if delta_notional > 0:
+                    delta_avg = delta_notional / delta
+            if previous_filled > 0 and previous_avg > 0:
+                aggregate_notional = previous_filled * previous_avg + delta * delta_avg
+                aggregate_filled = previous_filled + delta
+                aggregate_avg = aggregate_notional / aggregate_filled
+            else:
+                aggregate_filled = previous_filled + delta
+                aggregate_avg = delta_avg
+            signal_type = str(payload.get("signal_type") or row.get("signal_type") or "")
+            commission_quote = fee_breakdown_to_quote(
+                client,
+                symbol=symbol,
+                fees=fee_deltas,
+                fill_price=delta_avg,
+            )
+            protection_result: List[Dict[str, Any]] = []
+            try:
+                protection_result = self._attach_native_protection(
+                    client=client,
+                    payload=payload,
+                    symbol=symbol,
+                    signal_type=signal_type,
+                    quantity=delta,
+                    entry_price=delta_avg,
+                    exchange_config=exchange_config,
+                    market_type=market_type,
+                    client_order_id=f"qdprot{order_id}",
+                )
+            except Exception as exc:
+                append_strategy_log(
+                    strategy_id,
+                    "error",
+                    f"Native protection placement failed; runtime protection remains active: {symbol}: {exc}",
+                )
+            persist_strategy_fill(
+                strategy_id=strategy_id,
+                symbol=symbol,
+                signal_type=signal_type,
+                filled=delta,
+                avg_price=delta_avg,
+                exchange_config=exchange_config,
+                market_type=market_type,
+                order_id=order_id,
+                fill_source="worker_live_fill_sync",
+                commission=commission_delta,
+                commission_ccy=commission_ccy,
+                commission_quote=commission_quote,
+                close_reason=trade_close_reason_from_payload(payload, signal_type),
+                strategy_run_id=int(payload.get("strategy_run_id") or row.get("strategy_run_id") or 0),
+                order_intent_id=int(payload.get("order_intent_id") or row.get("order_intent_id") or 0),
+                exchange_id=exchange_id,
+                exchange_order_id=exchange_order_id,
+                raw_fill={
+                    "status": exchange_status,
+                    "cumulative_filled": cumulative_filled,
+                    "native_protection": protection_result,
+                },
+            )
+            append_strategy_log(
+                strategy_id,
+                "trade",
+                f"Exchange fill synced: {signal_type} {symbol} filled={delta:.6f} @ {delta_avg:.6f}",
+            )
+
+        if delta > ALPACA_FILL_DELTA_EPSILON and cumulative_avg <= 0:
+            exchange_status = "fill_price_missing"
+
+        if delta <= ALPACA_FILL_DELTA_EPSILON:
+            aggregate_filled = previous_filled
+            aggregate_avg = previous_avg
+
+        fee_backfilled = 0
+        if cumulative_fees and cumulative_avg > 0:
+            cumulative_quote_fee = fee_breakdown_to_quote(
+                client,
+                symbol=symbol,
+                fees=cumulative_fees,
+                fill_price=cumulative_avg,
+            )
+            fee_backfilled = backfill_zero_commission_trades(
+                order_id=order_id,
+                fees_by_ccy=cumulative_fees,
+                commission_quote=cumulative_quote_fee,
+            )
+
+        requested_qty = max(
+            0.0,
+            float(payload.get("amount") or row.get("amount") or aggregate_filled or 0.0),
+        )
+        queue_status, executable_qty = reconciled_queue_status(
+            client,
+            exchange_id=exchange_id,
+            symbol=symbol,
+            market_type=market_type,
+            requested=requested_qty,
+            filled=aggregate_filled,
+            avg_price=aggregate_avg,
+            exchange_status=exchange_status,
+            exchange_config=exchange_config if isinstance(exchange_config, dict) else {},
+        )
+
+        self._update_live_sent_order_snapshot(
+            order_id=order_id,
+            status=queue_status,
+            exchange_status=exchange_status,
+            filled=aggregate_filled,
+            avg_price=aggregate_avg,
+            exchange_response_json=json.dumps(
+                {
+                    "status": exchange_status,
+                    "filled": aggregate_filled,
+                    "avg_price": aggregate_avg,
+                    "requested_qty": requested_qty,
+                    "executable_qty": executable_qty,
+                    "live_fill_sync": {
+                        "tracked_filled": cumulative_filled,
+                        "tracked_avg_price": cumulative_avg,
+                        "fees_by_ccy": cumulative_fees,
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            dispatch_note=(
+                "live_fee_sync:retry"
+                if queue_status == "filled" and not cumulative_fees and delta <= ALPACA_FILL_DELTA_EPSILON
+                else ""
+            ),
+        )
+
+        if fee_backfilled:
+            append_strategy_log(
+                strategy_id,
+                "info",
+                f"Exchange fee reconciled: {symbol} rows={fee_backfilled}",
+            )
+
+    @staticmethod
+    def _attach_native_protection(
+        *,
+        client: Any,
+        payload: Dict[str, Any],
+        symbol: str,
+        signal_type: str,
+        quantity: float,
+        entry_price: float,
+        exchange_config: Dict[str, Any],
+        market_type: str,
+        client_order_id: str,
+    ) -> List[Dict[str, Any]]:
+        sig = str(signal_type or "").strip().lower()
+        if sig not in {"open_long", "add_long", "open_short", "add_short"}:
+            return []
+        if str(market_type or "").strip().lower() != "swap":
+            return []
+
+        from app.services.live_trading.native_protection import (
+            NativeProtectionRequest,
+            place_native_protection_orders,
+            protection_prices_from_payload,
+        )
+
+        pos_side = "short" if "short" in sig else "long"
+        stop, take, trailing, activation = protection_prices_from_payload(
+            payload,
+            entry_price=float(entry_price or 0.0),
+            pos_side=pos_side,
+        )
+        if stop <= 0 and take <= 0 and trailing <= 0:
+            return []
+        margin_mode = str(
+            payload.get("margin_mode")
+            or payload.get("marginMode")
+            or exchange_config.get("margin_mode")
+            or exchange_config.get("marginMode")
+            or "cross"
+        ).strip().lower()
+        request = NativeProtectionRequest(
+            symbol=str(symbol),
+            pos_side=pos_side,
+            quantity=float(quantity or 0.0),
+            entry_price=float(entry_price or 0.0),
+            stop_loss_price=stop,
+            take_profit_price=take,
+            trailing_stop_pct=trailing,
+            trailing_activation_pct=activation,
+            margin_mode="isolated" if margin_mode in ("isolated", "iso") else "cross",
+            leverage=float(payload.get("leverage") or exchange_config.get("leverage") or 1.0),
+            product_type=str(
+                payload.get("product_type")
+                or payload.get("productType")
+                or exchange_config.get("product_type")
+                or exchange_config.get("productType")
+                or "USDT-FUTURES"
+            ),
+            margin_coin=str(
+                payload.get("margin_coin")
+                or payload.get("marginCoin")
+                or exchange_config.get("margin_coin")
+                or exchange_config.get("marginCoin")
+                or "USDT"
+            ),
+            client_order_id=str(client_order_id or ""),
+        )
+        return place_native_protection_orders(client, request)
+
+    def _update_live_sent_order_snapshot(
+        self,
+        *,
+        order_id: int,
+        status: str,
+        exchange_status: str,
+        filled: float,
+        avg_price: float,
+        exchange_response_json: str,
+        dispatch_note: str = "",
+    ) -> None:
+        exchange_response_json = _redact_exchange_json(exchange_response_json)
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                UPDATE pending_orders
+                SET status = %s,
+                    dispatch_note = %s,
+                    filled = %s,
+                    avg_price = %s,
+                    exchange_response_json = %s,
+                    executed_at = CASE WHEN %s > 0 THEN COALESCE(executed_at, NOW()) ELSE executed_at END,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (
+                    str(status or "sent"),
+                    str(dispatch_note or f"live_fill_sync:{exchange_status or 'unknown'}"),
+                    float(filled or 0.0),
+                    float(avg_price or 0.0),
+                    str(exchange_response_json or ""),
+                    float(filled or 0.0),
+                    int(order_id),
+                ),
+            )
+            cur.execute(
+                """
+                UPDATE strategy_order_intents soi
+                SET status = CASE
+                        WHEN %s = 'filled' THEN 'filled'
+                        WHEN %s = 'cancelled' THEN 'cancelled'
+                        WHEN %s > 0 THEN 'partially_filled'
+                        ELSE 'submitted'
+                    END,
+                    exchange_order_id = COALESCE(NULLIF(po.exchange_order_id, ''), soi.exchange_order_id),
+                    updated_at = NOW()
+                FROM pending_orders po
+                WHERE po.id = %s
+                  AND po.order_intent_id = soi.id
+                """,
+                (
+                    str(status or "sent"),
+                    str(status or "sent"),
+                    float(filled or 0.0),
+                    int(order_id),
+                ),
+            )
+            db.commit()
+            cur.close()
 
     def _fetch_pending_orders(self, limit: int = 50) -> List[Dict[str, Any]]:
         try:
@@ -953,13 +1327,14 @@ class PendingOrderWorker:
             if (not notification_config) and strategy_id:
                 notification_config = self._load_notification_config(int(strategy_id))
 
+            stake_quote = calc_notional_value(float(price or 0.0), float(amount or 0.0)) or float(amount or 0.0)
             results = self._notifier.notify_signal(
                 strategy_id=int(strategy_id or 0),
                 strategy_name=str(strategy_name or ""),
                 symbol=str(symbol or ""),
                 signal_type=str(signal_type or ""),
                 price=float(price or 0.0),
-                stake_amount=float(amount or 0.0),
+                stake_amount=float(stake_quote),
                 direction=str(direction or "long"),
                 notification_config=notification_config if isinstance(notification_config, dict) else {},
                 extra={"pending_order_id": order_id, "mode": mode},
@@ -1022,6 +1397,176 @@ class PendingOrderWorker:
         except Exception:
             return {}
 
+    @staticmethod
+    def _as_float(value: Any, default: float = 0.0) -> float:
+        try:
+            return float(value)
+        except Exception:
+            return float(default)
+
+    def _estimate_min_order_notional(
+        self,
+        client: Any,
+        *,
+        symbol: str,
+        price: float,
+        market_order: bool = True,
+    ) -> Tuple[float, float]:
+        """Best-effort minQty/minNotional estimate from live client filters."""
+        px = float(price or 0.0)
+        if px <= 0 or client is None:
+            return 0.0, 0.0
+        try:
+            if not hasattr(client, "get_symbol_filters"):
+                return 0.0, 0.0
+            filters = client.get_symbol_filters(symbol=symbol) or {}
+            lot = {}
+            if isinstance(filters.get("MARKET_LOT_SIZE"), dict) and market_order:
+                lot = filters.get("MARKET_LOT_SIZE") or {}
+                try:
+                    if float(lot.get("minQty") or 0) <= 0:
+                        lot = filters.get("LOT_SIZE") or lot
+                except Exception:
+                    pass
+            if not lot and isinstance(filters.get("LOT_SIZE"), dict):
+                lot = filters.get("LOT_SIZE") or {}
+            min_qty = self._as_float((lot or {}).get("minQty"), 0.0)
+
+            min_notional = 0.0
+            notional_filter = filters.get("MIN_NOTIONAL") or filters.get("NOTIONAL") or {}
+            if isinstance(notional_filter, dict):
+                min_notional = self._as_float(
+                    notional_filter.get("notional")
+                    or notional_filter.get("minNotional")
+                    or notional_filter.get("minNotionalValue"),
+                    0.0,
+                )
+            if min_qty > 0:
+                min_notional = max(min_notional, min_qty * px)
+            return max(0.0, min_qty), max(0.0, min_notional)
+        except Exception:
+            return 0.0, 0.0
+
+    def _friendly_order_error(
+        self,
+        error: Any,
+        *,
+        client: Any,
+        exchange_id: str,
+        symbol: str,
+        signal_type: str,
+        amount: float,
+        price: float,
+        payload: Dict[str, Any],
+    ) -> str:
+        raw = str(error or "")
+        from app.services.pending_orders.error_classification import classify_exchange_order_error
+
+        classification = classify_exchange_order_error(raw)
+        category = str(classification.get("category") or "exchange_rejected")
+        if category == "transport":
+            return (
+                "Temporary exchange/network failure; the order was not confirmed. "
+                f"The exchange order state must be reconciled before any retry. Details: {raw}"
+            )
+        if category == "insufficient_funds":
+            return (
+                "Insufficient free balance or margin for this order. "
+                "Reduce the strategy allocation or free account collateral. "
+                f"Details: {raw}"
+            )
+        if category != "order_size":
+            return raw
+
+        px = float(price or payload.get("ref_price") or 0.0)
+        qty = float(amount or 0.0)
+        actual_notional = qty * px if px > 0 else 0.0
+        min_qty, min_notional = self._estimate_min_order_notional(
+            client,
+            symbol=str(symbol or ""),
+            price=px,
+            market_order=True,
+        )
+        sizing = payload.get("sizing") if isinstance(payload, dict) else {}
+        sizing = sizing if isinstance(sizing, dict) else {}
+        source = str(sizing.get("source") or "unknown")
+        entry_pct = sizing.get("entry_pct")
+        capital = sizing.get("initial_capital")
+        leverage = sizing.get("leverage") or payload.get("leverage")
+
+        parts = [
+            raw,
+            (
+                f"actual notional is about {actual_notional:.4f} USDT"
+                if actual_notional > 0
+                else f"actual order quantity is {qty:.12f}"
+            ),
+        ]
+        if min_notional > 0:
+            parts.append(f"minimum notional is about {min_notional:.4f} USDT at the current price")
+        elif min_qty > 0:
+            parts.append(f"exchange minimum quantity is about {min_qty:.12f}")
+        if capital is not None or entry_pct is not None or leverage is not None:
+            parts.append(
+                "sizing="
+                f"capital={self._as_float(capital, 0.0):.4f}, "
+                f"entry_pct={self._as_float(entry_pct, 0.0):.4f}%, "
+                f"leverage={self._as_float(leverage, 1.0):.4f}x, "
+                f"source={source}"
+            )
+        parts.append("Increase capital, entry percentage, or leverage, or choose a symbol that meets the minimum order size.")
+        return "; ".join(parts)
+
+    def _log_live_order_sizing(
+        self,
+        *,
+        strategy_id: int,
+        client: Any,
+        symbol: str,
+        signal_type: str,
+        reduce_only: bool,
+        amount: float,
+        ref_price: float,
+        leverage: float,
+        payload: Dict[str, Any],
+        phases: Dict[str, Any],
+    ) -> None:
+        if reduce_only or signal_type not in ("open_long", "open_short", "add_long", "add_short"):
+            return
+        try:
+            min_qty, min_notional = self._estimate_min_order_notional(
+                client,
+                symbol=str(symbol or ""),
+                price=float(ref_price or 0.0),
+                market_order=True,
+            )
+            sizing = payload.get("sizing") if isinstance(payload, dict) else {}
+            sizing = sizing if isinstance(sizing, dict) else {}
+            append_strategy_log(
+                strategy_id,
+                "info",
+                (
+                    "Live order sizing: "
+                    f"capital={self._as_float(sizing.get('initial_capital'), 0.0):.4f}, "
+                    f"entry_pct={self._as_float(sizing.get('entry_pct'), 0.0):.4f}%, "
+                    f"leverage={self._as_float(sizing.get('leverage') or leverage, 1.0):.4f}x, "
+                    f"price={float(ref_price or 0.0):.8f}, "
+                    f"final_qty={float(amount or 0.0):.12f}, "
+                    f"min_qty={float(min_qty or 0.0):.12f}, "
+                    f"min_notional={float(min_notional or 0.0):.4f}, "
+                    f"source={sizing.get('source') or 'unknown'}"
+                ),
+            )
+            phases["sizing_check"] = {
+                "amount": float(amount or 0.0),
+                "ref_price": float(ref_price or 0.0),
+                "min_qty": float(min_qty or 0.0),
+                "min_notional": float(min_notional or 0.0),
+                "sizing": sizing,
+            }
+        except Exception:
+            return
+
     def _load_strategy_name(self, strategy_id: int) -> str:
         try:
             with get_db_connection() as db:
@@ -1037,138 +1582,57 @@ class PendingOrderWorker:
         """
         Execute a pending order using direct exchange REST clients (no ccxt).
         """
-        strategy_id = int(payload.get("strategy_id") or order_row.get("strategy_id") or 0)
-        if strategy_id <= 0:
-            self._mark_failed(order_id=order_id, error="missing_strategy_id")
-            return
+        _console_print = console_print
 
-        def _notify_live_best_effort(
-            *,
-            status: str,
-            error: str = "",
-            exchange_id: str = "",
-            exchange_order_id: str = "",
-            price_hint: Optional[float] = None,
-            amount_hint: Optional[float] = None,
-        ) -> None:
-            """
-            Best-effort notifications for live execution.
-
-            Historically this worker only notified in execution_mode='signal'. For real trading ('live'),
-            users still want Telegram/browser alerts. This hook never blocks or changes order status.
-            """
-            try:
-                notification_config = payload.get("notification_config") or {}
-                if (not notification_config) and strategy_id:
-                    notification_config = self._load_notification_config(int(strategy_id))
-                if not notification_config:
-                    return
-
-                strategy_name = str(payload.get("strategy_name") or "").strip()
-                if not strategy_name:
-                    strategy_name = self._load_strategy_name(int(strategy_id)) or f"Strategy_{strategy_id}"
-
-                sym0 = payload.get("symbol") or order_row.get("symbol") or ""
-                sig0 = payload.get("signal_type") or order_row.get("signal_type") or ""
-                ref0 = float(payload.get("ref_price") or payload.get("price") or order_row.get("price") or 0.0)
-                amt0 = float(payload.get("amount") or order_row.get("amount") or 0.0)
-
-                px = float(price_hint) if (price_hint is not None and float(price_hint or 0.0) > 0) else ref0
-                amt = float(amount_hint) if (amount_hint is not None and float(amount_hint or 0.0) > 0) else amt0
-
-                results = self._notifier.notify_signal(
-                    strategy_id=int(strategy_id),
-                    strategy_name=str(strategy_name or ""),
-                    symbol=str(sym0 or ""),
-                    signal_type=str(sig0 or ""),
-                    price=float(px or 0.0),
-                    stake_amount=float(amt or 0.0),
-                    direction=("short" if "short" in str(sig0 or "").lower() else "long"),
-                    notification_config=notification_config if isinstance(notification_config, dict) else {},
-                    extra={
-                        "pending_order_id": int(order_id),
-                        "mode": "live",
-                        "status": str(status or ""),
-                        "error": str(error or ""),
-                        "exchange_id": str(exchange_id or ""),
-                        "exchange_order_id": str(exchange_order_id or ""),
-                    },
-                )
-                ok_channels = [c for c, r in (results or {}).items() if (r or {}).get("ok")]
-                fail_channels = [c for c, r in (results or {}).items() if not (r or {}).get("ok")]
-                if ok_channels or fail_channels:
-                    logger.info(
-                        f"live notify: pending_id={order_id}, strategy_id={strategy_id}, "
-                        f"ok={','.join(ok_channels) if ok_channels else '-'} "
-                        f"fail={','.join(fail_channels) if fail_channels else '-'}"
-                    )
-            except Exception as e:
-                logger.info(f"live notify skipped/failed: pending_id={order_id}, strategy_id={strategy_id}, err={e}")
-
-        def _console_print(msg: str) -> None:
-            try:
-                print(str(msg or ""), flush=True)
-            except Exception:
-                pass
-
-        signal_type = payload.get("signal_type") or order_row.get("signal_type")
-        symbol = payload.get("symbol") or order_row.get("symbol")
-        amount = float(payload.get("amount") or order_row.get("amount") or 0.0)
-        if not symbol or not signal_type:
-            self._mark_failed(order_id=order_id, error="missing_symbol_or_signal_type")
-            _console_print(f"[worker] order rejected: strategy_id={strategy_id} pending_id={order_id} missing symbol/signal_type")
-            _notify_live_best_effort(status="failed", error="missing_symbol_or_signal_type")
-            append_strategy_log(strategy_id, "error", f"Order rejected: missing symbol or signal_type")
-            return
-
-        cfg = load_strategy_configs(strategy_id)
-        strategy_user_id = int(cfg.get("user_id") or 1)
-        exchange_config = resolve_exchange_config(cfg.get("exchange_config") or {}, user_id=strategy_user_id)
-        safe_cfg = safe_exchange_config_for_log(exchange_config)
-        exchange_id = str(exchange_config.get("exchange_id") or "").strip().lower()
-        market_category = str(cfg.get("market_category") or "Crypto").strip()
-
-        # Pre-resolve market_type / trade_direction / bot_type so we can hand
-        # them to the centralized policy validator. Reading these here also
-        # lets the validator catch e.g. "alpaca + crypto + market_type=swap"
-        # instead of waiting for the broker to reject the order.
-        _pre_market_type = (
-            payload.get("market_type")
-            or order_row.get("market_type")
-            or cfg.get("market_type")
-            or exchange_config.get("market_type")
-            or "swap"
-        )
-        _pre_trading_cfg = cfg.get("trading_config") or {}
-        _pre_trade_direction = _pre_trading_cfg.get("trade_direction")
-        _pre_bot_type = _pre_trading_cfg.get("bot_type")
-
-        # Centralized validation: broker x market x market_type x direction x
-        # bot_type. Same call site that strategy CRUD uses, so an order can
-        # only fail here if the strategy was somehow created before the
-        # policy was tightened, or if the cfg drifted out of sync.
-        from app.services.broker_market_policy import validate_strategy_config
         try:
-            validate_strategy_config(
-                exchange_id=exchange_id,
-                market_category=market_category,
-                market_type=_pre_market_type,
-                trade_direction=_pre_trade_direction,
-                bot_type=_pre_bot_type,
-                require_exchange=True,
+            ctx = build_live_order_context(
+                order_id=order_id,
+                order_row=order_row,
+                payload=payload,
+                load_strategy_configs=load_strategy_configs,
+                resolve_exchange_config=resolve_exchange_config,
+                safe_exchange_config_for_log=safe_exchange_config_for_log,
             )
-        except ValueError as e:
-            err = f"policy_violation:{e}"
-            self._mark_failed(order_id=order_id, error=err)
-            _console_print(f"[worker] order rejected by policy: strategy_id={strategy_id} pending_id={order_id} err={e}")
-            _notify_live_best_effort(status="failed", error=err)
-            append_strategy_log(strategy_id, "error", f"Order rejected: {e}")
+        except LiveOrderRejected as rejected:
+            self._mark_failed(order_id=order_id, error=rejected.error)
+            if rejected.console_message:
+                _console_print(rejected.console_message)
+            if rejected.strategy_id > 0:
+                live_notifier = LiveOrderNotifier(
+                    order_id=order_id,
+                    strategy_id=rejected.strategy_id,
+                    order_row=order_row,
+                    payload=payload,
+                    notifier=self._notifier,
+                    load_notification_config=self._load_notification_config,
+                    load_strategy_name=self._load_strategy_name,
+                )
+                live_notifier.notify(status="failed", error=rejected.error)
+                if rejected.strategy_log:
+                    append_strategy_log(rejected.strategy_id, "error", rejected.strategy_log)
             return
 
-        market_type = (payload.get("market_type") or order_row.get("market_type") or cfg.get("market_type") or exchange_config.get("market_type") or "swap")
-        market_type = str(market_type or "swap").strip().lower()
-        if market_type in ("futures", "future", "perp", "perpetual"):
-            market_type = "swap"
+        strategy_id = ctx.strategy_id
+        signal_type = ctx.signal_type
+        symbol = ctx.symbol
+        amount = ctx.amount
+        cfg = ctx.cfg
+        exchange_config = ctx.exchange_config
+        safe_cfg = ctx.safe_exchange_config
+        exchange_id = ctx.exchange_id
+        market_category = ctx.market_category
+        market_type = ctx.market_type
+
+        live_notifier = LiveOrderNotifier(
+            order_id=order_id,
+            strategy_id=strategy_id,
+            order_row=order_row,
+            payload=payload,
+            notifier=self._notifier,
+            load_notification_config=self._load_notification_config,
+            load_strategy_name=self._load_strategy_name,
+        )
+        _notify_live_best_effort = live_notifier.notify
 
         client = None
         try:
@@ -1178,6 +1642,8 @@ class PendingOrderWorker:
             _console_print(f"[worker] create_client_failed: strategy_id={strategy_id} pending_id={order_id} err={e}")
             _notify_live_best_effort(status="failed", error=f"create_client_failed:{e}")
             append_strategy_log(strategy_id, "error", f"Exchange client creation failed ({exchange_id}): {e}")
+            if is_fatal_exchange_error(str(e)):
+                auto_stop_live_strategy(int(strategy_id), str(e), source="pending_order_client")
             return
 
         # Check if this is an IBKR client (US stocks)
@@ -1203,30 +1669,6 @@ class PendingOrderWorker:
             )
             return
 
-        # Check if this is an MT5 client (Forex)
-        global MT5Client
-        if MT5Client is None:
-            try:
-                from app.services.mt5_trading import MT5Client as _MT5Client
-                MT5Client = _MT5Client
-            except ImportError:
-                pass
-
-        if MT5Client is not None and isinstance(client, MT5Client):
-            # Execute MT5 order (separate flow for forex)
-            self._execute_mt5_order(
-                order_id=order_id,
-                order_row=order_row,
-                payload=payload,
-                client=client,
-                strategy_id=strategy_id,
-                exchange_config=exchange_config,
-                _notify_live_best_effort=_notify_live_best_effort,
-                _console_print=_console_print,
-            )
-            return
-
-        # Check if this is an Alpaca client (US stocks + crypto via REST)
         global AlpacaClient
         if AlpacaClient is None:
             try:
@@ -1249,27 +1691,15 @@ class PendingOrderWorker:
             )
             return
 
-        def _make_client_oid(phase: str = "") -> str:
-            """
-            Build a client order id.
-
-            OKX has strict clOrdId rules (length <= 32, alphanumeric only in practice).
-            We generate a compact, deterministic id per (strategy_id, pending_order_id, phase).
-            """
-            ph = str(phase or "").strip().lower()
-            # Keep ids stable and short.
-            if exchange_id == "okx":
-                base = f"qd{int(strategy_id)}{int(order_id)}{ph}"
-                # Keep only alphanumeric.
-                base = "".join([c for c in base if c.isalnum()])
-                if not base:
-                    base = f"qd{int(strategy_id)}{int(order_id)}"
-                # OKX max length is 32.
-                return base[:32]
-            # Other exchanges are more permissive.
-            return f"qd_{int(strategy_id)}_{int(order_id)}{('_' + ph) if ph else ''}"
-
-        client_oid = _make_client_oid("")
+        client_oid = make_client_order_id(exchange_id=exchange_id, strategy_id=strategy_id, order_id=order_id)
+        self._register_pending_order_binding(
+            order_id=order_id,
+            client_order_id=client_oid,
+            exchange_order_id="",
+            exchange_id=exchange_id,
+            market_type=market_type,
+            observed_filled=0.0,
+        )
         sig = str(signal_type or "").strip().lower()
         # Spot does not support short signals in this system.
         if market_type == "spot" and "short" in sig:
@@ -1286,6 +1716,13 @@ class PendingOrderWorker:
         _default_maker_offset_bps = float(os.getenv("MAKER_OFFSET_BPS", "2"))
 
         order_mode = str(payload.get("order_mode") or payload.get("orderMode") or _default_order_mode).strip().lower()
+        execution_algo = str(payload.get("execution_algo") or "").strip().lower()
+        if execution_algo == "market":
+            order_mode = "market"
+        elif execution_algo in ("limit_then_market", "maker", "maker_then_market"):
+            order_mode = "maker_then_market"
+        elif execution_algo == "limit":
+            order_mode = "limit"
         maker_wait_sec = float(payload.get("maker_wait_sec") or payload.get("makerWaitSec") or _default_maker_wait_sec)
         maker_offset_bps = float(payload.get("maker_offset_bps") or payload.get("makerOffsetBps") or _default_maker_offset_bps)
         if maker_wait_sec <= 0:
@@ -1296,21 +1733,9 @@ class PendingOrderWorker:
 
         ref_price = float(payload.get("ref_price") or payload.get("price") or order_row.get("price") or 0.0)
 
-        # Helper: map signal -> side/posSide/reduceOnly
-        # Include stop/tp/trailing exit labels (same exchange side as plain close_*).
-        def _signal_to_side_pos_reduce(sig_type: str):
-            st = (sig_type or "").strip().lower()
-            if st in ("open_long", "add_long"):
-                return "buy", "long", False
-            if st in ("open_short", "add_short"):
-                return "sell", "short", False
-            if st in ("close_long", "reduce_long", "close_long_stop", "close_long_profit", "close_long_trailing"):
-                return "sell", "long", True
-            if st in ("close_short", "reduce_short", "close_short_stop", "close_short_profit", "close_short_trailing"):
-                return "buy", "short", True
-            raise LiveTradingError(f"Unsupported signal_type: {sig_type}")
+        side, pos_side, reduce_only = signal_to_side_pos_reduce(signal_type)
 
-        side, pos_side, reduce_only = _signal_to_side_pos_reduce(signal_type)
+        from app.services.live_trading.position_query import query_exchange_position_size
 
         # Leverage handling (best-effort):
         # - For OKX swap, leverage must be set via private endpoint; otherwise exchange defaults apply.
@@ -1325,52 +1750,132 @@ class PendingOrderWorker:
         if leverage <= 0:
             leverage = 1.0
 
-        # [FEATURE] Sync positions before execution to ensure size is checking against reality
-        # The user requested to sync before EVERY live order to prevent mismatch.
+        # Refresh the account mirror before validating an opening order.
         try:
             logger.info(f"[Sync] Triggering pre-execution sync for strategy {strategy_id} before order {order_id}")
             self._sync_positions_best_effort(target_strategy_id=strategy_id)
         except Exception as e:
             logger.warning(f"Pre-execution sync failed: {e}")
 
-        # [FEATURE] Auto-correct amount for Close/Reduce signals if we hold less than requested
-        if reduce_only:
-            try:
-                with get_db_connection() as db:
-                    cur = db.cursor()
-                    # We need to find the specific position. 
-                    # Symbol stored in DB is normalized (e.g. BTC/USDT). 
-                    # The payload 'symbol' might be 'BTCUSDT' or 'BTC/USDT'.
-                    # We try to match what stored in DB.
-                    # Best effort: try exact match, then normalized.
-                    qry_sym = str(symbol or "").strip().upper()
-                    # Mapping logic similar to _sync:
-                    if qry_sym.endswith("USDT") and "/" not in qry_sym:
-                        qry_sym = f"{qry_sym[:-4]}/USDT"
-                    
-                    cur.execute(
-                        "SELECT size FROM qd_strategy_positions WHERE strategy_id = %s AND symbol = %s AND side = %s",
-                        (strategy_id, qry_sym, pos_side)
-                    )
-                    row = cur.fetchone()
-                    cur.close()
-                    
-                    if row:
-                        held_size = float(row["size"] or 0.0)
-                        if amount > held_size:
-                            logger.warning(f"[RiskControl] Adjusting Close amount from {amount} to {held_size} (Held) for {symbol}")
-                            amount = held_size
-                    else:
-                        # No position found in DB?
-                        # If reduce_only, and no position, maybe it's 0.
-                        logger.warning(f"[RiskControl] Close signal for {symbol} but NO position found in DB. Setting amount=0.")
-                        amount = 0.0
-            except Exception as e:
-                 logger.error(f"[RiskControl] Failed to check DB position logic: {e}")
+        pre_position_qty = 0.0
+        try:
+            pre_position_qty = float(
+                query_exchange_position_size(
+                    client=client,
+                    symbol=str(symbol),
+                    pos_side=str(pos_side or ""),
+                    market_type=str(market_type or "swap"),
+                    exchange_config=exchange_config if isinstance(exchange_config, dict) else {},
+                    strict=not reduce_only,
+                )
+                or 0.0
+            )
+        except Exception as e:
+            error = f"position_snapshot_failed:{e}"
+            self._mark_failed(order_id=order_id, error=error)
+            _notify_live_best_effort(status="failed", error=error)
+            append_strategy_log(strategy_id, "error", f"Order rejected because the exchange position snapshot failed: {symbol}")
+            return
 
+        ownership_enabled = supports_position_coexistence(market_type, exchange_id)
+        if not reduce_only and ownership_enabled:
+            credential_id = credential_id_from_exchange_config(exchange_config)
+            guard = evaluate_entry_position_guard(
+                client=client,
+                strategy_id=int(strategy_id),
+                user_id=int(cfg.get("user_id") or order_row.get("user_id") or 1),
+                credential_id=int(credential_id or 0),
+                exchange_id=str(exchange_id or ""),
+                market_type=str(market_type),
+                symbol=str(symbol),
+                side=str(pos_side),
+                strategy_config=cfg,
+                exchange_config=exchange_config if isinstance(exchange_config, dict) else {},
+                account_qty=float(pre_position_qty),
+                reference_price=float(ref_price or 0.0),
+            )
+            phases_ownership = guard.ownership
+            if guard.error:
+                self._mark_failed(order_id=order_id, error=guard.error)
+                _notify_live_best_effort(status="failed", error=guard.error)
+                if guard.log_message:
+                    append_strategy_log(strategy_id, guard.log_level, guard.log_message)
+                return
 
         # Collect raw exchange interactions / intermediate states for debugging & persistence.
-        phases: Dict[str, Any] = {}
+        phases: Dict[str, Any] = {"pre_position_qty": pre_position_qty}
+        if not reduce_only and ownership_enabled:
+            phases["position_ownership"] = phases_ownership
+
+        if not reduce_only and market_type in {"spot", "swap"}:
+            try:
+                from app.services.live_trading.account_risk import (
+                    account_risk_limits,
+                    account_risk_snapshot,
+                )
+
+                credential_id = credential_id_from_exchange_config(exchange_config)
+                risk_snapshot = account_risk_snapshot(
+                    user_id=int(cfg.get("user_id") or 1),
+                    credential_id=int(credential_id or 0),
+                    market_type=str(market_type),
+                    strategy_id=int(strategy_id),
+                    proposed_symbol=str(symbol),
+                    proposed_side=str(pos_side),
+                    proposed_quantity=float(amount or 0.0),
+                    proposed_price=float(ref_price or 0.0),
+                    proposed_leverage=float(leverage or 1.0),
+                    limits=account_risk_limits(cfg),
+                )
+                phases["account_risk"] = risk_snapshot
+                if not risk_snapshot.get("allowed"):
+                    violations = list(risk_snapshot.get("violations") or [])
+                    error = str(violations[0] if violations else "accountRisk.rejected")
+                    self._mark_failed(order_id=order_id, error=error)
+                    _notify_live_best_effort(status="failed", error=error)
+                    append_strategy_log(
+                        strategy_id,
+                        "warning",
+                        f"Order rejected by account risk controls: {','.join(violations)}",
+                    )
+                    return
+            except Exception as e:
+                error = f"accountRisk.snapshotFailed:{e}"
+                self._mark_failed(order_id=order_id, error=error)
+                _notify_live_best_effort(status="failed", error=error)
+                append_strategy_log(strategy_id, "error", "Order rejected because account risk could not be verified")
+                return
+
+        # Close/reduce: the strategy ledger is the ownership boundary.  The
+        # exchange position/balance may only reduce the requested quantity.
+        if reduce_only:
+            try:
+                amount, close_meta = resolve_reduce_only_quantity(
+                    strategy_id=int(strategy_id),
+                    symbol=str(symbol or ""),
+                    pos_side=str(pos_side or ""),
+                    requested_amount=float(amount or 0.0),
+                    client=client,
+                    market_type=str(market_type or "swap"),
+                    exchange_config=exchange_config,
+                    allow_exchange_fallback=False,
+                    user_id=int(cfg.get("user_id") or order_row.get("user_id") or 1),
+                    credential_id=int(credential_id_from_exchange_config(exchange_config) or 0),
+                )
+                if close_meta:
+                    phases["close_size_resolve"] = close_meta
+            except Exception as e:
+                error = f"protected_position_check_failed:{e}"
+                logger.error(f"[RiskControl] Failed to resolve close quantity: {e}")
+                phases["close_size_resolve_error"] = str(e)
+                self._mark_failed(order_id=order_id, error=error)
+                _notify_live_best_effort(status="failed", error=error)
+                append_strategy_log(
+                    strategy_id,
+                    "error",
+                    f"Close rejected because protected inventory could not be verified: {symbol}",
+                )
+                return
 
         # Ensure ref price exists (used by maker pricing, fallbacks, and local DB snapshots).
         if ref_price <= 0:
@@ -1380,842 +1885,403 @@ class PendingOrderWorker:
             except Exception:
                 pass
 
-        # Binance Futures leverage is per-symbol on the exchange side.
-        # If we do not set it, Binance may keep default 1x and the user will observe
-        # margin ~= notional (i.e., "margin = invested * leverage" when we sized using leverage).
-        if isinstance(client, BinanceFuturesClient) and market_type == "swap":
+        if requires_derivatives_account_configuration(
+            market_type=market_type,
+            reduce_only=reduce_only,
+        ):
             try:
-                client.set_leverage(symbol=str(symbol), leverage=float(leverage or 1.0))
-                phases["set_leverage"] = {"exchange": "binance", "symbol": str(symbol), "leverage": float(leverage or 1.0)}
+                from app.services.live_trading.account_configuration import configure_derivatives_account
+
+                margin_mode = str(
+                    payload.get("margin_mode")
+                    or payload.get("marginMode")
+                    or cfg.get("margin_mode")
+                    or cfg.get("marginMode")
+                    or "cross"
+                )
+                phases["account_configuration"] = configure_derivatives_account(
+                    client,
+                    exchange_id=exchange_id,
+                    symbol=str(symbol),
+                    leverage=float(leverage or 1.0),
+                    margin_mode=margin_mode,
+                )
             except Exception as e:
-                # Safer default: do NOT place orders with an unintended leverage.
-                err = f"binance_set_leverage_failed:{e}"
+                err = f"derivatives_account_configuration_failed:{e}"
                 logger.warning(f"live leverage set failed: pending_id={order_id}, strategy_id={strategy_id}, cfg={safe_cfg}, err={e}")
                 self._mark_failed(order_id=order_id, error=err)
                 _console_print(f"[worker] order rejected: strategy_id={strategy_id} pending_id={order_id} {err}")
                 _notify_live_best_effort(status="failed", error=err, amount_hint=amount, price_hint=ref_price)
-                append_strategy_log(strategy_id, "error", f"Binance set leverage failed for {symbol}: {e}")
+                append_strategy_log(strategy_id, "error", f"Leverage or margin-mode setup failed for {symbol}: {e}")
                 return
 
-        # Accumulate fills across phases
-        total_base = 0.0
-        total_quote = 0.0
-        total_fee = 0.0
-        fee_ccy = ""
+        fills = FillAccumulator()
 
-        def _apply_fill(filled_qty: float, avg_px: float) -> None:
-            nonlocal total_base, total_quote
-            fq = float(filled_qty or 0.0)
-            px = float(avg_px or 0.0)
-            if fq > 0 and px > 0:
-                total_base += fq
-                total_quote += fq * px
-
-        def _apply_fee(fee: float, ccy: str = "") -> None:
-            nonlocal total_fee, fee_ccy
+        # Spot close: cap to exchange free base (fees often make DB size > sellable free).
+        if reduce_only and market_type == "spot" and side == "sell":
             try:
-                fv = abs(float(fee or 0.0))
-            except Exception:
-                fv = 0.0
-            if fv > 0:
-                total_fee += fv
-                if (not fee_ccy) and ccy:
-                    fee_ccy = str(ccy or "")
+                from app.services.live_trading.spot_sizing import clamp_spot_close_quantity
 
-        def _fetch_fee_best_effort(*, order_id0: str, client_order_id0: str) -> Tuple[float, str]:
-            """
-            Some exchanges (notably Binance) do not expose commissions on order endpoints.
-            We fetch fills and sum commissions best-effort.
-            """
-            oid = str(order_id0 or "").strip()
-            if not oid:
-                return 0.0, ""
-            try:
-                if isinstance(client, BinanceFuturesClient):
-                    return client.get_fee_for_order(symbol=str(symbol), order_id=oid)
-                if isinstance(client, BinanceSpotClient):
-                    return client.get_fee_for_order(symbol=str(symbol), order_id=oid)
-            except Exception:
-                return 0.0, ""
-            return 0.0, ""
-
-        def _current_avg() -> float:
-            return float(total_quote / total_base) if total_base > 0 else 0.0
-
-        # For close/reduce signals, query actual exchange position to avoid insufficient balance due to fees
-        # The exchange position may be smaller than our recorded amount due to trading fees
-        if reduce_only and market_type == "swap":
-            try:
-                actual_pos_size = 0.0
-                if isinstance(client, OkxClient):
-                    inst_id = to_okx_swap_inst_id(str(symbol))
-                    pos_resp = client.get_positions(inst_id=inst_id)
-                    pos_data = (pos_resp.get("data") or []) if isinstance(pos_resp, dict) else []
-                    for pos in pos_data:
-                        if not isinstance(pos, dict):
-                            continue
-                        pos_inst = str(pos.get("instId") or "").strip()
-                        pos_ps = str(pos.get("posSide") or "").strip().lower()
-                        # Match instrument and position side
-                        if pos_inst == inst_id and pos_ps == pos_side:
-                            # OKX pos field is signed for net mode; use abs for simplicity
-                            pos_qty = abs(float(pos.get("pos") or 0.0))
-                            # Convert contracts to base amount using ctVal
-                            ct_val = float(pos.get("ctVal") or 0.0)
-                            if ct_val > 0:
-                                actual_pos_size = pos_qty * ct_val
-                            else:
-                                actual_pos_size = pos_qty
-                            break
-                elif isinstance(client, BinanceFuturesClient):
-                    pos_resp = client.get_positions() or []
-                    pos_list = pos_resp if isinstance(pos_resp, list) else []
-                    # Normalize symbol for matching (remove / or -)
-                    norm_sym = str(symbol or "").replace("/", "").replace("-", "").upper()
-                    for pos in pos_list:
-                        if not isinstance(pos, dict):
-                            continue
-                        pos_sym = str(pos.get("symbol") or "").upper()
-                        if pos_sym != norm_sym:
-                            continue
-                        # Match position side
-                        p_side = str(pos.get("positionSide") or "").strip().lower()
-                        if p_side == pos_side or (p_side == "both" and pos_side in ("long", "short")):
-                            pos_amt = abs(float(pos.get("positionAmt") or 0.0))
-                            if pos_amt > 0:
-                                actual_pos_size = pos_amt
-                                break
-                elif isinstance(client, BybitClient):
-                    pos_resp = client.get_positions(symbol=str(symbol or "")) or {}
-                    pos_list = (pos_resp.get("result") or {}).get("list") or [] if isinstance(pos_resp, dict) else []
-                    want = str(symbol or "").replace("/", "").replace("-", "").upper()
-                    for pos in pos_list:
-                        if not isinstance(pos, dict):
-                            continue
-                        pos_sym = str(pos.get("symbol") or "").strip().upper()
-                        if pos_sym != want:
-                            continue
-                        p_side = str(pos.get("side") or "").strip().lower()
-                        if (p_side == "buy" and pos_side == "long") or (p_side == "sell" and pos_side == "short"):
-                            pos_sz = abs(float(pos.get("size") or 0.0))
-                            if pos_sz > 0:
-                                actual_pos_size = pos_sz
-                                break
-                elif isinstance(client, BitgetMixClient):
-                    product_type = str(exchange_config.get("product_type") or exchange_config.get("productType") or "USDT-FUTURES")
-                    pos_resp = client.get_positions(product_type=product_type) or {}
-                    pos_list = (pos_resp.get("data") or []) if isinstance(pos_resp, dict) else []
-                    for pos in pos_list:
-                        if not isinstance(pos, dict):
-                            continue
-                        pos_sym = str(pos.get("symbol") or "")
-                        if pos_sym != str(symbol or ""):
-                            continue
-                        p_side = str(pos.get("holdSide") or "").strip().lower()
-                        if p_side == pos_side:
-                            pos_sz = abs(float(pos.get("total") or pos.get("available") or 0.0))
-                            if pos_sz > 0:
-                                actual_pos_size = pos_sz
-                                break
-                
-                # If we found actual position and it's smaller than requested, use actual size
-                if actual_pos_size > 0 and actual_pos_size < float(amount or 0.0):
-                    logger.info(
-                        f"Close position adjustment: pending_id={order_id}, strategy_id={strategy_id}, "
-                        f"requested={amount}, actual_pos={actual_pos_size}, using actual"
-                    )
-                    phases["pos_adjustment"] = {
-                        "requested": float(amount or 0.0),
-                        "actual_position": actual_pos_size,
-                        "using": actual_pos_size,
-                    }
-                    amount = actual_pos_size
+                new_amt, spot_meta = clamp_spot_close_quantity(
+                    client, symbol=str(symbol), requested_qty=float(amount or 0.0)
+                )
+                if spot_meta.get("adjusted"):
+                    phases["spot_close_adjustment"] = spot_meta
+                amount = new_amt
             except Exception as e:
-                # Best-effort only; log and continue with original amount
-                logger.warning(f"Failed to query position for close adjustment: pending_id={order_id}, err={e}")
-                phases["pos_query_error"] = str(e)
+                logger.warning(
+                    "Spot close amount adjustment failed: pending_id=%s, err=%s", order_id, e
+                )
+                phases["spot_close_adjust_error"] = str(e)
+
+        spot_quote_amt = 0.0
+        spot_market_buy_uses_quote = False
+        if market_type == "spot":
+            try:
+                from app.services.live_trading.spot_sizing import prepare_spot_live_order_sizes
+
+                amount, spot_quote_amt, spot_market_buy_uses_quote = prepare_spot_live_order_sizes(
+                    client,
+                    symbol=str(symbol),
+                    side=side,
+                    reduce_only=reduce_only,
+                    base_qty=float(amount or 0.0),
+                    ref_price=ref_price,
+                )
+                phases["spot_prepare"] = {
+                    "base_qty": amount,
+                    "quote_amt": spot_quote_amt,
+                    "market_buy_uses_quote": spot_market_buy_uses_quote,
+                }
+            except Exception as e:
+                logger.warning(
+                    "Spot size prepare failed: pending_id=%s, err=%s", order_id, e
+                )
+                phases["spot_prepare_error"] = str(e)
+
+        if market_type == "swap" and exchange_id == "bitget":
+            amount, phases["exchange_quantity_normalization"] = exchange_quantity_snapshot(
+                client, exchange_id=exchange_id, symbol=symbol, market_type=market_type,
+                requested=amount, exchange_config=exchange_config,
+            )
+
+        self._log_live_order_sizing(
+            strategy_id=strategy_id,
+            client=client,
+            symbol=symbol,
+            signal_type=signal_type,
+            reduce_only=reduce_only,
+            amount=amount,
+            ref_price=ref_price,
+            leverage=leverage,
+            payload=payload,
+            phases=phases,
+        )
 
         # Decide if we should use limit-first flow.
         use_limit_first = order_mode in ("maker", "limit", "limit_first", "maker_then_market")
 
         remaining = float(amount or 0.0)
-        if remaining <= 0:
-            self._mark_failed(order_id=order_id, error="invalid_amount")
-            _notify_live_best_effort(status="failed", error="invalid_amount", amount_hint=amount)
-            append_strategy_log(strategy_id, "error", f"Order rejected: invalid amount ({amount}) for {symbol} {signal_type}")
+        # Close/reduce: retry the strategy-ledger lookup once after a sync.  A
+        # missing strategy position still resolves to zero; account inventory
+        # is never adopted as strategy-owned quantity.
+        if (
+            remaining <= 0
+            and reduce_only
+            and not (spot_market_buy_uses_quote and spot_quote_amt > 0)
+        ):
+            phases["close_size_retry"] = {"trigger": "zero_after_first_resolve"}
+            try:
+                logger.info(
+                    "[CloseRetry] Close qty is 0 for strategy=%s %s %s; re-syncing positions",
+                    strategy_id,
+                    symbol,
+                    signal_type,
+                )
+                self._sync_positions_best_effort(target_strategy_id=strategy_id)
+                amount, retry_meta = resolve_reduce_only_quantity(
+                    strategy_id=int(strategy_id),
+                    symbol=str(symbol or ""),
+                    pos_side=str(pos_side or ""),
+                    requested_amount=float(payload.get("amount") or order_row.get("amount") or 0.0),
+                    client=client,
+                    market_type=str(market_type or "swap"),
+                    exchange_config=exchange_config,
+                    allow_exchange_fallback=False,
+                    user_id=int(cfg.get("user_id") or order_row.get("user_id") or 1),
+                    credential_id=int(credential_id_from_exchange_config(exchange_config) or 0),
+                )
+                if retry_meta:
+                    phases["close_size_retry"].update(retry_meta)
+                remaining = float(amount or 0.0)
+                if remaining > 0 and market_type == "swap" and exchange_id == "bitget":
+                    amount, phases["exchange_quantity_normalization"] = exchange_quantity_snapshot(
+                        client, exchange_id=exchange_id, symbol=symbol, market_type=market_type,
+                        requested=remaining, exchange_config=exchange_config, source="close_size_retry",
+                    )
+                    remaining = float(amount or 0.0)
+                if remaining > 0:
+                    logger.info(
+                        "[CloseRetry] Resolved close qty=%s for strategy=%s %s %s",
+                        remaining,
+                        strategy_id,
+                        symbol,
+                        signal_type,
+                    )
+            except Exception as e:
+                logger.warning(
+                    "[CloseRetry] Re-sync/resolve failed: pending_id=%s strategy=%s err=%s",
+                    order_id,
+                    strategy_id,
+                    e,
+                )
+                phases["close_size_retry"]["error"] = str(e)
+
+        if remaining <= 0 and not (spot_market_buy_uses_quote and spot_quote_amt > 0):
+            friendly_error = self._friendly_order_error(
+                "invalid amount",
+                client=client,
+                exchange_id=exchange_id,
+                symbol=symbol,
+                signal_type=signal_type,
+                amount=amount,
+                price=ref_price,
+                payload=payload,
+            )
+            self._mark_failed(order_id=order_id, error=friendly_error)
+            _notify_live_best_effort(status="failed", error=friendly_error, amount_hint=amount)
+            if reduce_only:
+                append_strategy_log(
+                    strategy_id,
+                    "warning",
+                    f"Close skipped: {friendly_error} for {symbol} {signal_type} "
+                    f"(no position after sync; check exchange/DB alignment)",
+                )
+            else:
+                append_strategy_log(
+                    strategy_id,
+                    "error",
+                    f"Order rejected: {friendly_error} for {symbol} {signal_type}",
+                )
             return
 
-        # Phase 1: limit (hang order)
         limit_order_id = ""
-        if use_limit_first:
-            try:
-                # price adjustment to reduce immediate taker fills (best-effort)
-                limit_price = float(ref_price or 0.0)
-                if limit_price <= 0:
-                    raise LiveTradingError("missing_ref_price_for_limit_order")
-                if side == "buy":
-                    limit_price = limit_price * (1.0 - maker_offset)
-                else:
-                    limit_price = limit_price * (1.0 + maker_offset)
-
-                limit_client_oid = _make_client_oid("lmt")
-                if isinstance(client, BinanceFuturesClient):
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side="BUY" if side == "buy" else "SELL",
-                        quantity=remaining,
-                        price=limit_price,
-                        reduce_only=reduce_only,
-                        position_side=pos_side,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, BinanceSpotClient):
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side="BUY" if side == "buy" else "SELL",
-                        quantity=remaining,
-                        price=limit_price,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, OkxClient):
-                    td_mode = str(payload.get("margin_mode") or payload.get("td_mode") or "cross")
-                    # Ensure leverage is configured for this instrument before placing order.
-                    if market_type == "swap":
-                        try:
-                            inst_id = to_okx_swap_inst_id(str(symbol))
-                            client.set_leverage(inst_id=inst_id, lever=leverage, mgn_mode=td_mode, pos_side=pos_side)
-                        except Exception:
-                            # If leverage set fails, let place_order raise and mark failed.
-                            pass
-                    res1 = client.place_limit_order(
-                        market_type=market_type,
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        pos_side=pos_side,
-                        td_mode=td_mode,
-                        reduce_only=reduce_only,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, BitgetMixClient):
-                    product_type = str(exchange_config.get("product_type") or exchange_config.get("productType") or "USDT-FUTURES")
-                    margin_coin = str(exchange_config.get("margin_coin") or exchange_config.get("marginCoin") or "USDT")
-                    margin_mode = str(payload.get("margin_mode") or payload.get("marginMode") or exchange_config.get("margin_mode") or exchange_config.get("marginMode") or "cross")
-                    # Best-effort set leverage for Bitget mix before placing orders (otherwise exchange defaults apply).
-                    try:
-                        if market_type == "swap":
-                            client.set_leverage(
-                                symbol=str(symbol),
-                                leverage=leverage,
-                                margin_coin=margin_coin,
-                                product_type=product_type,
-                                margin_mode=margin_mode,
-                                hold_side=pos_side,
-                            )
-                    except Exception:
-                        pass
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        margin_coin=margin_coin,
-                        product_type=product_type,
-                        margin_mode=margin_mode,
-                        reduce_only=reduce_only,
-                        post_only=(order_mode in ("maker", "maker_then_market", "limit_first", "limit")),
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, BitgetSpotClient):
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, BybitClient):
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        qty=remaining,
-                        price=limit_price,
-                        reduce_only=reduce_only,
-                        pos_side=pos_side,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, CoinbaseExchangeClient):
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, KrakenClient):
-                    # Kraken is spot-only and returns txid as order id.
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, KrakenFuturesClient):
-                    # Kraken Futures expects instrument symbols; size is treated as contracts in this client.
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        reduce_only=reduce_only,
-                        post_only=(order_mode in ("maker", "maker_then_market", "limit_first", "limit")),
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, KucoinSpotClient):
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, KucoinFuturesClient):
-                    try:
-                        if market_type == "swap":
-                            client.set_leverage(symbol=str(symbol), leverage=leverage)
-                    except Exception:
-                        pass
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        reduce_only=reduce_only,
-                        post_only=(order_mode in ("maker", "maker_then_market", "limit_first", "limit")),
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, GateSpotClient):
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, GateUsdtFuturesClient):
-                    # Best-effort set leverage before futures order
-                    try:
-                        client.set_leverage(contract=to_gate_currency_pair(str(symbol)), leverage=leverage)
-                    except Exception:
-                        pass
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        reduce_only=reduce_only,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, DeepcoinClient):
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        qty=remaining,
-                        price=limit_price,
-                        reduce_only=reduce_only,
-                        pos_side=pos_side,
-                        client_order_id=limit_client_oid,
-                    )
-                elif isinstance(client, HtxClient):
-                    if market_type == "swap":
-                        try:
-                            client.set_leverage(symbol=str(symbol), leverage=leverage)
-                        except Exception:
-                            pass
-                    res1 = client.place_limit_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        price=limit_price,
-                        reduce_only=reduce_only,
-                        pos_side=pos_side,
-                        client_order_id=limit_client_oid,
-                    )
-                else:
-                    raise LiveTradingError(f"Unsupported client type: {type(client)}")
-
-                limit_order_id = str(res1.exchange_order_id or "")
-                phases["limit_place"] = res1.raw
-
-                # Wait for fills
-                if isinstance(client, BinanceFuturesClient):
-                    q = client.wait_for_fill(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, BinanceSpotClient):
-                    q = client.wait_for_fill(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, OkxClient):
-                    q = client.wait_for_fill(symbol=str(symbol), ord_id=limit_order_id, cl_ord_id=limit_client_oid, market_type=market_type, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, BitgetMixClient):
-                    product_type = str(exchange_config.get("product_type") or exchange_config.get("productType") or "USDT-FUTURES")
-                    # Bitget /mix/order/fills may lag behind order detail; use at least a few seconds for fee capture.
-                    bg_limit_wait = max(float(maker_wait_sec or 0.0), 8.0)
-                    q = client.wait_for_fill(symbol=str(symbol), product_type=product_type, order_id=limit_order_id, client_oid=limit_client_oid, max_wait_sec=bg_limit_wait)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, BitgetSpotClient):
-                    bg_spot_limit_wait = max(float(maker_wait_sec or 0.0), 8.0)
-                    q = client.wait_for_fill(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid, max_wait_sec=bg_spot_limit_wait)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, BybitClient):
-                    q = client.wait_for_fill(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, CoinbaseExchangeClient):
-                    q = client.wait_for_fill(order_id=limit_order_id, client_order_id=limit_client_oid, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, KrakenClient):
-                    q = client.wait_for_fill(order_id=limit_order_id, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, KrakenFuturesClient):
-                    q = client.wait_for_fill(order_id=limit_order_id, client_order_id=limit_client_oid, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, KucoinSpotClient):
-                    q = client.wait_for_fill(order_id=limit_order_id, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, KucoinFuturesClient):
-                    q = client.wait_for_fill(order_id=limit_order_id, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, GateSpotClient):
-                    gate_spot_limit_wait = max(float(maker_wait_sec or 0.0), 8.0)
-                    q = client.wait_for_fill(order_id=limit_order_id, max_wait_sec=gate_spot_limit_wait)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, GateUsdtFuturesClient):
-                    gate_limit_wait = max(float(maker_wait_sec or 0.0), 8.0)
-                    q = client.wait_for_fill(order_id=limit_order_id, contract=to_gate_currency_pair(str(symbol)), max_wait_sec=gate_limit_wait)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, DeepcoinClient):
-                    q = client.wait_for_fill(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-                elif isinstance(client, HtxClient):
-                    q = client.wait_for_fill(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid, max_wait_sec=maker_wait_sec)
-                    phases["limit_query"] = q
-                    _apply_fill(float(q.get("filled") or 0.0), float(q.get("avg_price") or 0.0))
-                    _apply_fee(float(q.get("fee") or 0.0), str(q.get("fee_ccy") or ""))
-
-                remaining = max(0.0, float(amount or 0.0) - total_base)
-
-                # Tail guard: if remaining is below the exchange min tradable amount, do NOT chase it with a market order.
-                # This avoids the common case: limit partially fills, remainder is too small => market phase fails, yet
-                # the exchange already opened a position (user sees "failed" incorrectly).
-                if remaining > 0 and isinstance(client, OkxClient) and market_type == "swap":
-                    try:
-                        inst_id = to_okx_swap_inst_id(str(symbol))
-                        inst = client.get_instrument(inst_type="SWAP", inst_id=inst_id) or {}
-                        lot_sz = float(inst.get("lotSz") or 0.0)  # contracts step
-                        min_sz = float(inst.get("minSz") or 0.0)  # min contracts
-                        ct_val = float(inst.get("ctVal") or 0.0)  # base per contract
-                        # Convert contract min to base min (best-effort)
-                        min_contract = min_sz if min_sz > 0 else (lot_sz if lot_sz > 0 else 0.0)
-                        min_base = (min_contract * ct_val) if (min_contract > 0 and ct_val > 0) else 0.0
-                        if min_base > 0 and remaining < (min_base * 0.999999):
-                            phases["tail_guard"] = {
-                                "exchange": "okx",
-                                "inst_id": inst_id,
-                                "remaining": remaining,
-                                "min_base": min_base,
-                            }
-                            remaining = 0.0
-                    except Exception:
-                        pass
-
-                # Cancel if not fully filled
-                if remaining > max(0.0, float(amount or 0.0) * 0.001):
-                    try:
-                        if isinstance(client, BinanceFuturesClient):
-                            phases["limit_cancel"] = client.cancel_order(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid)
-                        elif isinstance(client, BinanceSpotClient):
-                            phases["limit_cancel"] = client.cancel_order(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid)
-                        elif isinstance(client, OkxClient):
-                            phases["limit_cancel"] = client.cancel_order(market_type=market_type, symbol=str(symbol), ord_id=limit_order_id, cl_ord_id=limit_client_oid)
-                        elif isinstance(client, BitgetMixClient):
-                            product_type = str(exchange_config.get("product_type") or exchange_config.get("productType") or "USDT-FUTURES")
-                            margin_coin = str(exchange_config.get("margin_coin") or exchange_config.get("marginCoin") or "USDT")
-                            phases["limit_cancel"] = client.cancel_order(symbol=str(symbol), product_type=product_type, margin_coin=margin_coin, order_id=limit_order_id, client_oid=limit_client_oid)
-                        elif isinstance(client, BitgetSpotClient):
-                            phases["limit_cancel"] = client.cancel_order(symbol=str(symbol), client_order_id=limit_client_oid)
-                        elif isinstance(client, BybitClient):
-                            phases["limit_cancel"] = client.cancel_order(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid)
-                        elif isinstance(client, CoinbaseExchangeClient):
-                            phases["limit_cancel"] = client.cancel_order(order_id=limit_order_id, client_order_id=limit_client_oid)
-                        elif isinstance(client, KrakenClient):
-                            phases["limit_cancel"] = client.cancel_order(order_id=limit_order_id)
-                        elif isinstance(client, KrakenFuturesClient):
-                            phases["limit_cancel"] = client.cancel_order(order_id=limit_order_id, client_order_id=limit_client_oid)
-                        elif isinstance(client, KucoinSpotClient):
-                            phases["limit_cancel"] = client.cancel_order(order_id=limit_order_id, client_order_id=limit_client_oid)
-                        elif isinstance(client, KucoinFuturesClient):
-                            phases["limit_cancel"] = client.cancel_order(order_id=limit_order_id, client_order_id=limit_client_oid)
-                        elif isinstance(client, GateSpotClient):
-                            phases["limit_cancel"] = client.cancel_order(order_id=limit_order_id)
-                        elif isinstance(client, GateUsdtFuturesClient):
-                            phases["limit_cancel"] = client.cancel_order(order_id=limit_order_id)
-                        elif isinstance(client, DeepcoinClient):
-                            phases["limit_cancel"] = client.cancel_order(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid)
-                        elif isinstance(client, HtxClient):
-                            phases["limit_cancel"] = client.cancel_order(symbol=str(symbol), order_id=limit_order_id, client_order_id=limit_client_oid)
-                    except Exception:
-                        pass
-            except LiveTradingError as e:
-                logger.warning(f"live limit phase failed: pending_id={order_id}, strategy_id={strategy_id}, cfg={safe_cfg}, err={e}")
-                # Fall back to market for full amount
-                remaining = float(amount or 0.0)
-                phases["limit_error"] = str(e)
-                append_strategy_log(strategy_id, "error", f"Exchange limit order failed ({exchange_id} {symbol}): {e}, falling back to market")
-            except Exception as e:
-                logger.warning(f"live limit phase unexpected error: pending_id={order_id}, strategy_id={strategy_id}, cfg={safe_cfg}, err={e}")
-                remaining = float(amount or 0.0)
-                phases["limit_error"] = str(e)
-                append_strategy_log(strategy_id, "error", f"Limit order unexpected error ({exchange_id} {symbol}): {e}, falling back to market")
-
-        # Phase 2: market for remaining
+        limit_client_oid = ""
         market_order_id = ""
-        market_client_oid = _make_client_oid("mkt")
-        if remaining > 0:
-            try:
-                if isinstance(client, BinanceFuturesClient):
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side="BUY" if side == "buy" else "SELL",
-                        quantity=remaining,
-                        reduce_only=reduce_only,
-                        position_side=pos_side,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, BinanceSpotClient):
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side="BUY" if side == "buy" else "SELL",
-                        quantity=remaining,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, OkxClient):
-                    td_mode = str(payload.get("margin_mode") or payload.get("td_mode") or "cross")
-                    if market_type == "swap":
-                        try:
-                            inst_id = to_okx_swap_inst_id(str(symbol))
-                            client.set_leverage(inst_id=inst_id, lever=leverage, mgn_mode=td_mode, pos_side=pos_side)
-                        except Exception:
-                            pass
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        market_type=market_type,
-                        pos_side=pos_side,
-                        td_mode=td_mode,
-                        reduce_only=reduce_only,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, BitgetMixClient):
-                    product_type = str(exchange_config.get("product_type") or exchange_config.get("productType") or "USDT-FUTURES")
-                    margin_coin = str(exchange_config.get("margin_coin") or exchange_config.get("marginCoin") or "USDT")
-                    margin_mode = str(payload.get("margin_mode") or payload.get("marginMode") or exchange_config.get("margin_mode") or exchange_config.get("marginMode") or "cross")
-                    try:
-                        if market_type == "swap":
-                            client.set_leverage(
-                                symbol=str(symbol),
-                                leverage=leverage,
-                                margin_coin=margin_coin,
-                                product_type=product_type,
-                                margin_mode=margin_mode,
-                                hold_side=pos_side,
-                            )
-                    except Exception:
-                        pass
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        margin_coin=margin_coin,
-                        product_type=product_type,
-                        margin_mode=margin_mode,
-                        reduce_only=reduce_only,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, BitgetSpotClient):
-                    # For Bitget spot market BUY, convert base->quote using ref_price (hummingbot style).
-                    mkt_size = remaining
-                    if side == "buy" and ref_price > 0:
-                        mkt_size = remaining * ref_price
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=mkt_size,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, BybitClient):
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        qty=remaining,
-                        reduce_only=reduce_only,
-                        pos_side=pos_side,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, CoinbaseExchangeClient):
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, KrakenClient):
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, KrakenFuturesClient):
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        reduce_only=reduce_only,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, KucoinSpotClient):
-                    # KuCoin market BUY expects quote funds; convert base->quote using ref_price.
-                    if side == "buy" and ref_price > 0:
-                        res2 = client.place_market_order(
-                            symbol=str(symbol),
-                            side=side,
-                            size=float(remaining) * float(ref_price),
-                            quote_size=True,
-                            client_order_id=market_client_oid,
+        market_client_oid = make_client_order_id(
+            exchange_id=exchange_id,
+            strategy_id=strategy_id,
+            order_id=order_id,
+            phase="mkt",
+        )
+        try:
+            limit_price = 0.0
+            if execution_algo == "limit" or use_limit_first:
+                explicit_limit_price = float(payload.get("limit_price") or 0.0)
+                limit_price = explicit_limit_price or maker_limit_price(
+                    ref_price=ref_price,
+                    side=side,
+                    maker_offset=maker_offset,
+                )
+                limit_client_oid = make_client_order_id(
+                    exchange_id=exchange_id,
+                    strategy_id=strategy_id,
+                    order_id=order_id,
+                    phase="lmt",
+                )
+            adapter = LiveOrderPhaseAdapter(
+                client=client,
+                exchange_id=exchange_id,
+                payload=payload,
+                exchange_config=exchange_config,
+                order_mode=order_mode,
+                ref_price=ref_price,
+                spot_quote_amt=spot_quote_amt,
+                spot_market_buy_uses_quote=spot_market_buy_uses_quote,
+            )
+            intent = OrderIntent(
+                symbol=str(symbol),
+                side=side,
+                quantity=float(remaining or 0.0),
+                market_type=market_type,
+                price=float(limit_price or 0.0),
+                pos_side=pos_side,
+                reduce_only=reduce_only,
+                client_order_id=market_client_oid,
+                fallback_client_order_id=market_client_oid,
+                leverage=leverage,
+                margin_mode=str(payload.get("margin_mode") or payload.get("td_mode") or "cross"),
+                exchange_config=exchange_config,
+            )
+            if execution_algo == "limit":
+                intent = OrderIntent(
+                    symbol=intent.symbol,
+                    side=intent.side,
+                    quantity=intent.quantity,
+                    market_type=intent.market_type,
+                    price=intent.price,
+                    pos_side=intent.pos_side,
+                    reduce_only=intent.reduce_only,
+                    client_order_id=limit_client_oid,
+                    fallback_client_order_id=market_client_oid,
+                    leverage=intent.leverage,
+                    margin_mode=intent.margin_mode,
+                    exchange_config=intent.exchange_config,
+                )
+                execution_result = RestingLimitExecutor(adapter).execute(intent)
+                limit_order_id = str(execution_result.exchange_order_id or "")
+            elif use_limit_first:
+                intent = OrderIntent(
+                    symbol=intent.symbol,
+                    side=intent.side,
+                    quantity=intent.quantity,
+                    market_type=intent.market_type,
+                    price=intent.price,
+                    pos_side=intent.pos_side,
+                    reduce_only=intent.reduce_only,
+                    client_order_id=limit_client_oid,
+                    fallback_client_order_id=market_client_oid,
+                    leverage=intent.leverage,
+                    margin_mode=intent.margin_mode,
+                    exchange_config=intent.exchange_config,
+                )
+                execution_result = LimitThenMarketExecutor(
+                    adapter,
+                    max_wait_sec=maker_wait_sec,
+                    fallback_to_market=bool(
+                        payload.get(
+                            "close_fallback_to_market" if reduce_only else "open_fallback_to_market",
+                            True,
                         )
-                    else:
-                        res2 = client.place_market_order(
-                            symbol=str(symbol),
-                            side=side,
-                            size=remaining,
-                            quote_size=False,
-                            client_order_id=market_client_oid,
-                        )
-                elif isinstance(client, KucoinFuturesClient):
-                    try:
-                        if market_type == "swap":
-                            client.set_leverage(symbol=str(symbol), leverage=leverage)
-                    except Exception:
-                        pass
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        reduce_only=reduce_only,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, GateSpotClient):
-                    mkt_size = remaining
-                    if side == "buy" and ref_price > 0:
-                        mkt_size = remaining * ref_price
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=mkt_size,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, GateUsdtFuturesClient):
-                    try:
-                        client.set_leverage(contract=to_gate_currency_pair(str(symbol)), leverage=leverage)
-                    except Exception:
-                        pass
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        size=remaining,
-                        reduce_only=reduce_only,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, DeepcoinClient):
-                    if market_type == "swap":
-                        try:
-                            client.set_leverage(symbol=str(symbol), leverage=leverage)
-                        except Exception:
-                            pass
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        qty=remaining,
-                        reduce_only=reduce_only,
-                        pos_side=pos_side,
-                        client_order_id=market_client_oid,
-                    )
-                elif isinstance(client, HtxClient):
-                    if market_type == "swap":
-                        try:
-                            client.set_leverage(symbol=str(symbol), leverage=leverage)
-                        except Exception:
-                            pass
-                    res2 = client.place_market_order(
-                        symbol=str(symbol),
-                        side=side,
-                        qty=remaining,
-                        reduce_only=reduce_only,
-                        pos_side=pos_side,
-                        client_order_id=market_client_oid,
-                    )
-                else:
-                    raise LiveTradingError(f"Unsupported client type: {type(client)}")
-
-                market_order_id = str(res2.exchange_order_id or "")
-                phases["market_place"] = res2.raw
-
-                # Query fills (short wait)
-                if isinstance(client, BinanceFuturesClient):
-                    q2 = client.wait_for_fill(symbol=str(symbol), order_id=market_order_id, client_order_id=market_client_oid, max_wait_sec=5.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, BinanceSpotClient):
-                    q2 = client.wait_for_fill(symbol=str(symbol), order_id=market_order_id, client_order_id=market_client_oid, max_wait_sec=5.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, OkxClient):
-                    # OKX fills endpoint may lag shortly after execution; wait a bit longer to capture fee.
-                    q2 = client.wait_for_fill(symbol=str(symbol), ord_id=market_order_id, cl_ord_id=market_client_oid, market_type=market_type, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, BitgetMixClient):
-                    product_type = str(exchange_config.get("product_type") or exchange_config.get("productType") or "USDT-FUTURES")
-                    q2 = client.wait_for_fill(symbol=str(symbol), product_type=product_type, order_id=market_order_id, client_oid=market_client_oid, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, BitgetSpotClient):
-                    q2 = client.wait_for_fill(symbol=str(symbol), order_id=market_order_id, client_order_id=market_client_oid, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, BybitClient):
-                    q2 = client.wait_for_fill(symbol=str(symbol), order_id=market_order_id, client_order_id=market_client_oid, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, CoinbaseExchangeClient):
-                    q2 = client.wait_for_fill(order_id=market_order_id, client_order_id=market_client_oid, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, KrakenClient):
-                    q2 = client.wait_for_fill(order_id=market_order_id, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, KrakenFuturesClient):
-                    q2 = client.wait_for_fill(order_id=market_order_id, client_order_id=market_client_oid, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, KucoinSpotClient):
-                    q2 = client.wait_for_fill(order_id=market_order_id, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, KucoinFuturesClient):
-                    q2 = client.wait_for_fill(order_id=market_order_id, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, GateSpotClient):
-                    q2 = client.wait_for_fill(order_id=market_order_id, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, GateUsdtFuturesClient):
-                    q2 = client.wait_for_fill(order_id=market_order_id, contract=to_gate_currency_pair(str(symbol)), max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, DeepcoinClient):
-                    q2 = client.wait_for_fill(symbol=str(symbol), order_id=market_order_id, client_order_id=market_client_oid, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-                elif isinstance(client, HtxClient):
-                    q2 = client.wait_for_fill(symbol=str(symbol), order_id=market_order_id, client_order_id=market_client_oid, max_wait_sec=12.0)
-                    phases["market_query"] = q2
-                    _apply_fill(float(q2.get("filled") or 0.0), float(q2.get("avg_price") or 0.0))
-                    _apply_fee(float(q2.get("fee") or 0.0), str(q2.get("fee_ccy") or ""))
-            except LiveTradingError as e:
-                logger.warning(f"live market phase failed: pending_id={order_id}, strategy_id={strategy_id}, cfg={safe_cfg}, err={e}")
-                phases["market_error"] = str(e)
-                # If we already got any fills in the limit phase, treat as partial success instead of failing the whole order.
-                if float(total_base or 0.0) > 0:
-                    _console_print(
-                        f"[worker] market tail failed but partial filled: strategy_id={strategy_id} pending_id={order_id} filled={total_base} err={e}"
-                    )
-                    remaining = 0.0
-                    append_strategy_log(strategy_id, "error", f"Exchange market order partially failed ({symbol} {signal_type}): {e} (partial filled={total_base})")
-                else:
-                    self._mark_failed(order_id=order_id, error=str(e))
-                    _console_print(f"[worker] order failed: strategy_id={strategy_id} pending_id={order_id} err={e}")
-                    _notify_live_best_effort(status="failed", error=str(e), amount_hint=amount, price_hint=ref_price)
-                    append_strategy_log(strategy_id, "error", f"Exchange order failed ({exchange_id} {symbol} {signal_type}): {e}")
-                    return
-            except Exception as e:
-                logger.warning(f"live market phase unexpected error: pending_id={order_id}, strategy_id={strategy_id}, cfg={safe_cfg}, err={e}")
-                self._mark_failed(order_id=order_id, error=str(e))
-                _console_print(f"[worker] order unexpected error: strategy_id={strategy_id} pending_id={order_id} err={e}")
-                _notify_live_best_effort(status="failed", error=str(e), amount_hint=amount, price_hint=ref_price)
-                append_strategy_log(strategy_id, "error", f"Unexpected order error ({exchange_id} {symbol} {signal_type}): {e}")
+                    ),
+                ).execute(intent)
+            else:
+                execution_result = MarketOrderExecutor(adapter).execute(intent)
+            phases["executor"] = execution_result.raw
+            if not execution_result.success:
+                friendly_error = self._friendly_order_error(
+                    execution_result.error,
+                    client=client,
+                    exchange_id=exchange_id,
+                    symbol=symbol,
+                    signal_type=signal_type,
+                    amount=amount,
+                    price=ref_price,
+                    payload=payload,
+                )
+                self._mark_failed(order_id=order_id, error=friendly_error)
+                _console_print(f"[worker] order failed: strategy_id={strategy_id} pending_id={order_id} err={friendly_error}")
+                _notify_live_best_effort(status="failed", error=friendly_error, amount_hint=amount, price_hint=ref_price)
+                append_strategy_log(strategy_id, "error", f"Exchange order failed ({exchange_id} {symbol} {signal_type}): {friendly_error}")
                 return
+            apply_execution_result(fills, execution_result)
+            if execution_algo != "limit":
+                market_order_id = str(execution_result.exchange_order_id or "")
+        except LiveTradingError as e:
+            logger.warning(f"live executor failed: pending_id={order_id}, strategy_id={strategy_id}, cfg={safe_cfg}, err={e}")
+            friendly_error = self._friendly_order_error(
+                e,
+                client=client,
+                exchange_id=exchange_id,
+                symbol=symbol,
+                signal_type=signal_type,
+                amount=amount,
+                price=ref_price,
+                payload=payload,
+            )
+            self._mark_failed(order_id=order_id, error=friendly_error)
+            _console_print(f"[worker] order failed: strategy_id={strategy_id} pending_id={order_id} err={friendly_error}")
+            _notify_live_best_effort(status="failed", error=friendly_error, amount_hint=amount, price_hint=ref_price)
+            append_strategy_log(strategy_id, "error", f"Exchange order failed ({exchange_id} {symbol} {signal_type}): {friendly_error}")
+            return
+        except Exception as e:
+            logger.warning(f"live executor unexpected error: pending_id={order_id}, strategy_id={strategy_id}, cfg={safe_cfg}, err={e}")
+            self._mark_failed(order_id=order_id, error=str(e))
+            _console_print(f"[worker] order unexpected error: strategy_id={strategy_id} pending_id={order_id} err={e}")
+            _notify_live_best_effort(status="failed", error=str(e), amount_hint=amount, price_hint=ref_price)
+            append_strategy_log(strategy_id, "error", f"Unexpected order error ({exchange_id} {symbol} {signal_type}): {e}")
+            return
 
-        # Build final result (best-effort)
-        filled_final = float(total_base or 0.0)
-        avg_final = float(_current_avg() or 0.0)
-        if filled_final <= 0 and ref_price > 0:
-            filled_final = float(amount or 0.0)
-            avg_final = float(ref_price or 0.0)
+        # Build final result (best-effort); live path never fabricates fill qty from request amount.
+        filled_final = float(fills.total_base or 0.0)
+        avg_final = float(fills.avg_price() or 0.0)
+
+        ex_oid_for_recovery = str(market_order_id or limit_order_id or "")
+        coid_for_recovery = str(
+            market_client_oid if market_order_id else (limit_client_oid if limit_order_id else "")
+        )
+        if filled_final <= 0 and ex_oid_for_recovery:
+            from app.services.live_trading.fill_recovery import try_recover_zero_fill
+
+            rec_filled, rec_avg, rec_src = try_recover_zero_fill(
+                client,
+                symbol=str(symbol),
+                market_type=str(market_type or "swap"),
+                exchange_config=exchange_config if isinstance(exchange_config, dict) else {},
+                exchange_order_id=ex_oid_for_recovery,
+                client_order_id=coid_for_recovery,
+                requested_qty=float(amount or 0.0),
+                signal_type=str(signal_type or ""),
+                pos_side=str(pos_side or ""),
+                pre_position_qty=float(pre_position_qty or 0.0),
+                ref_price=float(ref_price or 0.0),
+            )
+            if rec_filled > 0:
+                filled_final = rec_filled
+                avg_final = rec_avg if rec_avg > 0 else float(ref_price or 0.0)
+                phases["fill_recovery"] = {
+                    "source": rec_src,
+                    "filled": rec_filled,
+                    "avg_price": avg_final,
+                    "exchange_order_id": ex_oid_for_recovery,
+                }
+                append_strategy_log(
+                    strategy_id,
+                    "info",
+                    f"Fill recovered ({rec_src}): {signal_type} {symbol} qty={rec_filled:.6f} @ ~{avg_final:.4f}",
+                )
+
+        if filled_final > 0 and avg_final > 0:
+            try:
+                native_protection = self._attach_native_protection(
+                    client=client,
+                    payload=payload,
+                    symbol=str(symbol),
+                    signal_type=str(signal_type),
+                    quantity=filled_final,
+                    entry_price=avg_final,
+                    exchange_config=exchange_config,
+                    market_type=str(market_type),
+                    client_order_id=f"qdprot{order_id}",
+                )
+                if native_protection:
+                    phases["native_protection"] = native_protection
+                    append_strategy_log(
+                        strategy_id,
+                        "info",
+                        f"Native protection attached: {symbol} orders={len(native_protection)}",
+                    )
+            except Exception as e:
+                phases["native_protection_error"] = str(e)
+                logger.error(
+                    "Native protection failed pending_id=%s strategy_id=%s symbol=%s: %s",
+                    order_id,
+                    strategy_id,
+                    symbol,
+                    e,
+                )
+                append_strategy_log(
+                    strategy_id,
+                    "error",
+                    f"Native protection placement failed; runtime protection remains active: {symbol}: {e}",
+                )
 
         res = type("Tmp", (), {"exchange_id": str(exchange_config.get("exchange_id") or ""), "exchange_order_id": str(market_order_id or limit_order_id), "raw": phases, "filled": filled_final, "avg_price": avg_final})()
 
         executed_at = int(time.time())
         filled = filled_final
         avg_price = avg_final
-        post_query: Dict[str, Any] = phases
+        post_query: Dict[str, Any] = {**phases, "fee_breakdown": dict(fills.fees_by_ccy)}
 
         # Persist queue result first (idempotency / observability).
         try:
@@ -2227,7 +2293,9 @@ class PendingOrderWorker:
                 exchange_response_json=json.dumps({"phases": (post_query or {})}, ensure_ascii=False),
                 filled=filled,
                 avg_price=avg_price,
-                executed_at=executed_at,
+                executed_at=executed_at if filled > 0 else None,
+                final_filled=is_final_fill(amount, filled, avg_price, execution_result.status),
+                client_order_id=coid_for_recovery,
             )
             _console_print(f"[worker] order sent: strategy_id={strategy_id} pending_id={order_id} exchange={res.exchange_id} order_id={res.exchange_order_id} filled={filled} avg={avg_price}")
         except Exception as e:
@@ -2235,34 +2303,56 @@ class PendingOrderWorker:
 
         # Record trade + update local position snapshot (best-effort).
         try:
-            if filled > 0 and avg_price > 0:
+            recordable_filled = self._unrecorded_pending_fill(order_id, filled)
+            if recordable_filled > 0 and avg_price > 0:
+                from app.services.live_trading.fee_quote import fee_to_quote
+
+                commission_quote = 0.0
+                commission_quote_known = True
+                for fee_currency, fee_amount in fills.fees_by_ccy.items():
+                    converted = fee_to_quote(
+                        client,
+                        symbol=str(symbol),
+                        fee=float(fee_amount or 0.0),
+                        fee_ccy="" if fee_currency == "UNKNOWN" else fee_currency,
+                        fill_price=float(avg_price),
+                    )
+                    if converted is None:
+                        commission_quote_known = False
+                        break
+                    commission_quote += converted
+                if not commission_quote_known:
+                    commission_quote = None
                 logger.info(
                     f"live record begin: pending_id={order_id} strategy_id={strategy_id} symbol={symbol} "
-                    f"signal={signal_type} filled={filled} avg_price={avg_price} fee={total_fee} fee_ccy={fee_ccy}"
+                    f"signal={signal_type} filled={filled} avg_price={avg_price} fee={fills.total_fee} fee_ccy={fills.fee_ccy}"
                 )
-                profit, _pos = apply_fill_to_local_position(
-                    strategy_id=strategy_id,
-                    symbol=str(symbol),
-                    signal_type=str(signal_type),
-                    filled=filled,
-                    avg_price=avg_price,
-                )
-                # Best-effort: subtract commission from profit if fee is in USDT/USDC/USD.
-                if profit is not None and total_fee > 0 and str(fee_ccy or "").upper() in ("USDT", "USDC", "USD"):
-                    profit = float(profit) - float(total_fee)
-                record_trade(
-                    strategy_id=strategy_id,
-                    symbol=str(symbol),
-                    trade_type=str(signal_type),
-                    price=avg_price,
-                    amount=filled,
-                    commission=float(total_fee or 0.0),
-                    commission_ccy=str(fee_ccy or "").strip().upper(),
-                    profit=profit,
-                )
+                _close_reason = trade_close_reason_from_payload(payload, str(signal_type))
+                profit, matched_entry = persist_strategy_fill(
+                        strategy_id=int(strategy_id),
+                        symbol=str(symbol),
+                        signal_type=str(signal_type),
+                        filled=float(recordable_filled), position_filled=proportional_spot_position_fill_quantity(str(market_type or "swap"), str(symbol), str(signal_type), float(recordable_filled), float(filled), dict(fills.fees_by_ccy)),
+                        avg_price=float(avg_price),
+                        exchange_config=exchange_config,
+                        market_type=str(market_type or "swap"),
+                        order_id=int(order_id),
+                        fill_source="worker",
+                        commission=float(fills.total_fee or 0.0),
+                        commission_ccy=str(fills.fee_ccy or "").strip().upper(),
+                        commission_quote=commission_quote,
+                        close_reason=_close_reason,
+                        strategy_run_id=int(payload.get("strategy_run_id") or order_row.get("strategy_run_id") or 0),
+                        order_intent_id=int(payload.get("order_intent_id") or order_row.get("order_intent_id") or 0),
+                        exchange_id=str(res.exchange_id or ""),
+                        exchange_order_id=str(res.exchange_order_id or ""),
+                        fee_status="actual" if fills.fees_by_ccy else "pending",
+                        fee_source="rest" if fills.fees_by_ccy else "",
+                        raw_fill=post_query or {},
+                    )
                 logger.info(f"live record done: pending_id={order_id} strategy_id={strategy_id} symbol={symbol} signal={signal_type}")
                 _profit_str = f", profit={profit:.4f}" if profit is not None else ""
-                _fee_str = f", fee={total_fee:.6f} {fee_ccy}" if total_fee > 0 else ""
+                _fee_str = f", fee={fills.total_fee:.6f} {fills.fee_ccy}" if fills.total_fee > 0 else ""
                 _reason_parts = []
                 _reason = str(payload.get("reason") or "").strip()
                 if _reason:
@@ -2310,10 +2400,7 @@ class PendingOrderWorker:
         """
         Execute order via Interactive Brokers for US stocks.
 
-        Simplified flow compared to crypto (no maker->market fallback):
-        - Place market order directly
-        - Wait for fill
-        - Record trade
+        Supports market/limit entries and native attached protection orders.
         """
         signal_type = payload.get("signal_type") or order_row.get("signal_type")
         symbol = payload.get("symbol") or order_row.get("symbol")
@@ -2322,17 +2409,9 @@ class PendingOrderWorker:
 
         sig = str(signal_type or "").strip().lower()
 
-        # Stocks: no short selling in basic implementation
-        if "short" in sig:
-            self._mark_failed(order_id=order_id, error="ibkr_stock_short_not_supported")
-            _console_print(f"[worker] IBKR order rejected: strategy_id={strategy_id} pending_id={order_id} short not supported")
-            _notify_live_best_effort(status="failed", error="ibkr_stock_short_not_supported")
-            return
-
-        # Map signal to action (include stop/tp/trailing aliases)
-        if sig in ("open_long", "add_long"):
+        if sig in ("open_long", "add_long", "close_short", "reduce_short", "close_short_stop", "close_short_profit", "close_short_trailing"):
             action = "buy"
-        elif sig in ("close_long", "reduce_long", "close_long_stop", "close_long_profit", "close_long_trailing"):
+        elif sig in ("close_long", "reduce_long", "close_long_stop", "close_long_profit", "close_long_trailing", "open_short", "add_short"):
             action = "sell"
         else:
             self._mark_failed(order_id=order_id, error=f"ibkr_unsupported_signal:{signal_type}")
@@ -2350,13 +2429,38 @@ class PendingOrderWorker:
         ).strip()
 
         try:
-            # Place market order via IBKR
-            result = client.place_market_order(
-                symbol=symbol,
-                side=action,
-                quantity=amount,
-                market_type=market_type,
+            order_type, limit_price = _broker_order_type(payload, ref_price)
+            protection_ref = limit_price if order_type == "limit" else ref_price
+            stop_price, take_price = _broker_protection_prices(
+                payload,
+                signal_type=str(signal_type or ""),
+                entry_price=protection_ref,
             )
+            if stop_price > 0 or take_price > 0:
+                result = client.place_bracket_order(
+                    symbol=symbol,
+                    side=action,
+                    quantity=amount,
+                    take_profit_price=take_price,
+                    stop_loss_price=stop_price,
+                    limit_price=limit_price if order_type == "limit" else 0.0,
+                    market_type=market_type,
+                )
+            elif order_type == "limit":
+                result = client.place_limit_order(
+                    symbol=symbol,
+                    side=action,
+                    quantity=amount,
+                    price=limit_price,
+                    market_type=market_type,
+                )
+            else:
+                result = client.place_market_order(
+                    symbol=symbol,
+                    side=action,
+                    quantity=amount,
+                    market_type=market_type,
+                )
 
             if not result.success:
                 self._mark_failed(order_id=order_id, error=f"ibkr_order_failed:{result.message}")
@@ -2368,13 +2472,15 @@ class PendingOrderWorker:
             filled = float(result.filled or 0.0)
             avg_price = float(result.avg_price or 0.0)
             exchange_order_id = str(result.order_id or "")
-
-            if avg_price <= 0 and ref_price > 0:
-                logger.warning(f"[worker] IBKR order avg_price=0, using ref_price={ref_price} as fallback: strategy_id={strategy_id} pending_id={order_id}")
-                avg_price = ref_price
-            if filled <= 0:
-                logger.warning(f"[worker] IBKR order filled=0, using amount={amount} as fallback: strategy_id={strategy_id} pending_id={order_id}")
-                filled = amount
+            commission, commission_ccy = _commission_snapshot(result.raw)
+            from app.services.live_trading.fee_quote import fee_to_quote
+            commission_quote = fee_to_quote(
+                client,
+                symbol=str(symbol),
+                fee=commission,
+                fee_ccy=commission_ccy,
+                fill_price=avg_price,
+            )
 
             executed_at = int(time.time())
 
@@ -2387,33 +2493,40 @@ class PendingOrderWorker:
                 exchange_response_json=json.dumps(result.raw or {}, ensure_ascii=False),
                 filled=filled,
                 avg_price=avg_price,
-                executed_at=executed_at,
+                executed_at=executed_at if filled > 0 else None,
+                final_filled=is_final_fill(amount, filled, avg_price, result.status),
             )
             _console_print(f"[worker] IBKR order sent: strategy_id={strategy_id} pending_id={order_id} order_id={exchange_order_id} filled={filled} avg={avg_price}")
 
             # Record trade and update position
             try:
-                if filled > 0 and avg_price > 0:
+                recordable_filled = self._unrecorded_pending_fill(order_id, filled)
+                if recordable_filled > 0 and avg_price > 0:
                     logger.info(
                         f"IBKR record begin: pending_id={order_id} strategy_id={strategy_id} symbol={symbol} "
                         f"signal={signal_type} filled={filled} avg_price={avg_price}"
                     )
-                    profit, _pos = apply_fill_to_local_position(
-                        strategy_id=strategy_id,
+                    profit, matched_entry = persist_strategy_fill(
+                        strategy_id=int(strategy_id),
                         symbol=str(symbol),
                         signal_type=str(signal_type),
-                        filled=filled,
-                        avg_price=avg_price,
-                    )
-                    record_trade(
-                        strategy_id=strategy_id,
-                        symbol=str(symbol),
-                        trade_type=str(signal_type),
-                        price=avg_price,
-                        amount=filled,
-                        commission=0.0,  # IBKR commission is complex, skip for now
-                        commission_ccy="USD",
-                        profit=profit,
+                        filled=float(recordable_filled),
+                        avg_price=float(avg_price),
+                        exchange_config=exchange_config,
+                        market_type=str(market_type or "USStock"),
+                        order_id=int(order_id),
+                        fill_source="worker_ibkr",
+                        commission=commission,
+                        commission_ccy=commission_ccy,
+                        commission_quote=commission_quote,
+                        close_reason=trade_close_reason_from_payload(payload, str(signal_type)),
+                        strategy_run_id=int(payload.get("strategy_run_id") or order_row.get("strategy_run_id") or 0),
+                        order_intent_id=int(payload.get("order_intent_id") or order_row.get("order_intent_id") or 0),
+                        exchange_id="ibkr",
+                        exchange_order_id=str(exchange_order_id or ""),
+                        fee_status="actual" if abs(float(commission or 0.0)) > 1e-18 else "pending",
+                        fee_source="rest" if abs(float(commission or 0.0)) > 1e-18 else "",
+                        raw_fill=result.raw or {},
                     )
                     logger.info(f"IBKR record done: pending_id={order_id} strategy_id={strategy_id} symbol={symbol}")
                     _pstr = f", profit={profit:.4f}" if profit is not None else ""
@@ -2439,34 +2552,8 @@ class PendingOrderWorker:
             _console_print(f"[worker] IBKR order exception: strategy_id={strategy_id} pending_id={order_id} err={e}")
             _notify_live_best_effort(status="failed", error=str(e))
             append_strategy_log(strategy_id, "error", f"IBKR order exception ({symbol} {signal_type}): {e}")
-            # Auto-stop strategy on fatal connectivity issues (e.g. TWS/IBG not reachable).
-            try:
-                msg = str(e)
-                m = msg.lower()
-                is_fatal = any(tok in m for tok in (
-                    "connection refused",
-                    "connect call failed",
-                    "errno 111",
-                    "make sure api port on tws",
-                ))
-                if is_fatal:
-                    try:
-                        append_strategy_log(strategy_id, "error", f"Auto-stopped: IBKR connection failed: {msg}")
-                    except Exception:
-                        pass
-                    try:
-                        with get_db_connection() as db:
-                            cur = db.cursor()
-                            cur.execute(
-                                "UPDATE qd_strategies_trading SET status = 'stopped' WHERE id = %s AND status = 'running'",
-                                (int(strategy_id),),
-                            )
-                            db.commit()
-                            cur.close()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            if is_fatal_exchange_error(str(e)):
+                auto_stop_live_strategy(int(strategy_id), str(e), source="ibkr_order")
 
     def _execute_alpaca_order(
         self,
@@ -2484,8 +2571,7 @@ class PendingOrderWorker:
         """
         Execute order via Alpaca for US stocks (USStock) or crypto.
 
-        Mirrors `_execute_ibkr_order`: market order, brief poll for fill,
-        record trade, mark sent. Long-only — short signals are rejected.
+        Supports market/limit orders and Alpaca equity bracket protection.
         """
         signal_type = payload.get("signal_type") or order_row.get("signal_type")
         symbol = payload.get("symbol") or order_row.get("symbol")
@@ -2494,15 +2580,9 @@ class PendingOrderWorker:
 
         sig = str(signal_type or "").strip().lower()
 
-        if "short" in sig:
-            self._mark_failed(order_id=order_id, error="alpaca_short_not_supported")
-            _console_print(f"[worker] Alpaca order rejected: strategy_id={strategy_id} pending_id={order_id} short not supported")
-            _notify_live_best_effort(status="failed", error="alpaca_short_not_supported")
-            return
-
-        if sig in ("open_long", "add_long"):
+        if sig in ("open_long", "add_long", "close_short", "reduce_short", "close_short_stop", "close_short_profit", "close_short_trailing"):
             action = "buy"
-        elif sig in ("close_long", "reduce_long", "close_long_stop", "close_long_profit", "close_long_trailing"):
+        elif sig in ("close_long", "reduce_long", "close_long_stop", "close_long_profit", "close_long_trailing", "open_short", "add_short"):
             action = "sell"
         else:
             self._mark_failed(order_id=order_id, error=f"alpaca_unsupported_signal:{signal_type}")
@@ -2514,14 +2594,42 @@ class PendingOrderWorker:
         # strategy's market_category (USStock by default).
         mc = (market_category or "USStock").strip()
         market_type_for_client = "crypto" if mc.lower() in ("crypto", "cryptocurrency") else "USStock"
+        if market_type_for_client == "crypto" and "short" in sig:
+            self._mark_failed(order_id=order_id, error="alpaca_crypto_short_not_supported")
+            _notify_live_best_effort(status="failed", error="alpaca_crypto_short_not_supported")
+            return
 
         try:
-            result = client.place_market_order(
-                symbol=symbol,
-                side=action,
-                quantity=amount,
-                market_type=market_type_for_client,
+            order_type, limit_price = _broker_order_type(payload, ref_price)
+            protection_ref = limit_price if order_type == "limit" else ref_price
+            stop_price, take_price = _broker_protection_prices(
+                payload,
+                signal_type=str(signal_type or ""),
+                entry_price=protection_ref,
             )
+            protection_kwargs = {}
+            if market_type_for_client == "USStock" and (stop_price > 0 or take_price > 0):
+                protection_kwargs = {
+                    "stop_loss_price": stop_price,
+                    "take_profit_price": take_price,
+                }
+            if order_type == "limit":
+                result = client.place_limit_order(
+                    symbol=symbol,
+                    side=action,
+                    quantity=amount,
+                    price=limit_price,
+                    market_type=market_type_for_client,
+                    **protection_kwargs,
+                )
+            else:
+                result = client.place_market_order(
+                    symbol=symbol,
+                    side=action,
+                    quantity=amount,
+                    market_type=market_type_for_client,
+                    **protection_kwargs,
+                )
 
             if not result.success:
                 self._mark_failed(order_id=order_id, error=f"alpaca_order_failed:{result.message}")
@@ -2533,19 +2641,28 @@ class PendingOrderWorker:
             filled = float(result.filled or 0.0)
             avg_price = float(result.avg_price or 0.0)
             exchange_order_id = str(result.order_id or "")
+            commission, commission_ccy = _commission_snapshot(result.raw)
+            from app.services.live_trading.fee_quote import fee_to_quote
+            commission_quote = fee_to_quote(
+                client,
+                symbol=str(symbol),
+                fee=commission,
+                fee_ccy=commission_ccy,
+                fill_price=avg_price,
+            )
 
             if avg_price <= 0 and ref_price > 0:
-                logger.warning(
-                    f"[worker] Alpaca order avg_price=0, using ref_price={ref_price} as fallback: "
-                    f"strategy_id={strategy_id} pending_id={order_id}"
-                )
-                avg_price = ref_price
-            if filled <= 0:
-                logger.warning(
-                    f"[worker] Alpaca order filled=0, using amount={amount} as fallback: "
-                    f"strategy_id={strategy_id} pending_id={order_id}"
-                )
-                filled = amount
+                if filled > 0:
+                    logger.warning(
+                        f"[worker] Alpaca order avg_price=0, using ref_price={ref_price} as fallback: "
+                        f"strategy_id={strategy_id} pending_id={order_id}"
+                    )
+                    avg_price = ref_price
+                else:
+                    logger.info(
+                        f"[worker] Alpaca order submitted but not filled yet: "
+                        f"strategy_id={strategy_id} pending_id={order_id} status={result.status}"
+                    )
 
             executed_at = int(time.time())
 
@@ -2557,7 +2674,9 @@ class PendingOrderWorker:
                 exchange_response_json=json.dumps(result.raw or {}, ensure_ascii=False),
                 filled=filled,
                 avg_price=avg_price,
-                executed_at=executed_at,
+                executed_at=executed_at if filled > 0 else None,
+                final_filled=is_final_fill(amount, filled, avg_price, result.status),
+                client_order_id=str((result.raw or {}).get("client_order_id") or ""),
             )
             _console_print(
                 f"[worker] Alpaca order sent: strategy_id={strategy_id} pending_id={order_id} "
@@ -2565,28 +2684,40 @@ class PendingOrderWorker:
             )
 
             try:
-                if filled > 0 and avg_price > 0:
-                    profit, _pos = apply_fill_to_local_position(
-                        strategy_id=strategy_id,
+                recordable_filled = self._unrecorded_pending_fill(order_id, filled)
+                if recordable_filled > 0 and avg_price > 0:
+                    profit, matched_entry = persist_strategy_fill(
+                        strategy_id=int(strategy_id),
                         symbol=str(symbol),
                         signal_type=str(signal_type),
-                        filled=filled,
-                        avg_price=avg_price,
+                        filled=float(recordable_filled),
+                        avg_price=float(avg_price),
+                        exchange_config=exchange_config,
+                        market_type=str(market_type_for_client or "USStock"),
+                        order_id=int(order_id),
+                        fill_source="worker_alpaca",
+                        commission=commission,
+                        commission_ccy=commission_ccy,
+                        commission_quote=commission_quote,
+                        close_reason=trade_close_reason_from_payload(payload, str(signal_type)),
+                        strategy_run_id=int(payload.get("strategy_run_id") or order_row.get("strategy_run_id") or 0),
+                        order_intent_id=int(payload.get("order_intent_id") or order_row.get("order_intent_id") or 0),
+                        exchange_id="alpaca",
+                        exchange_order_id=str(exchange_order_id or ""),
+                        fee_status="actual" if abs(float(commission or 0.0)) > 1e-18 else "pending",
+                        fee_source="rest" if abs(float(commission or 0.0)) > 1e-18 else "",
+                        raw_fill=result.raw or {},
                     )
-                    record_trade(
-                        strategy_id=strategy_id,
-                        symbol=str(symbol),
-                        trade_type=str(signal_type),
-                        price=avg_price,
-                        amount=filled,
-                        commission=0.0,  # Alpaca commissions are zero on stocks; crypto has fees in raw
-                        commission_ccy="USD",
-                        profit=profit,
-                    )
+                    logger.info(f"Alpaca record done: pending_id={order_id} strategy_id={strategy_id} symbol={symbol}")
                     _pstr = f", profit={profit:.4f}" if profit is not None else ""
                     append_strategy_log(
                         strategy_id, "trade",
                         f"Trade executed: {signal_type} {symbol} filled={filled:.6f} @ {avg_price:.6f}{_pstr} (exchange=alpaca)",
+                    )
+                else:
+                    append_strategy_log(
+                        strategy_id, "info",
+                        f"Alpaca order submitted: {signal_type} {symbol} status={result.status or 'submitted'}, awaiting fill",
                     )
             except Exception as e:
                 logger.warning(f"Alpaca record_trade/update_position failed: pending_id={order_id}, err={e}")
@@ -2606,152 +2737,6 @@ class PendingOrderWorker:
             _notify_live_best_effort(status="failed", error=str(e))
             append_strategy_log(strategy_id, "error", f"Alpaca order exception ({symbol} {signal_type}): {e}")
 
-    def _execute_mt5_order(
-        self,
-        *,
-        order_id: int,
-        order_row: Dict[str, Any],
-        payload: Dict[str, Any],
-        client,  # MT5Client instance
-        strategy_id: int,
-        exchange_config: Dict[str, Any],
-        _notify_live_best_effort,
-        _console_print,
-    ) -> None:
-        """
-        Execute order via MetaTrader 5 for forex trading.
-
-        Simplified flow compared to crypto (no maker->market fallback):
-        - Place market order directly
-        - Wait for fill
-        - Record trade
-        """
-        signal_type = payload.get("signal_type") or order_row.get("signal_type")
-        symbol = payload.get("symbol") or order_row.get("symbol")
-        amount = float(payload.get("amount") or order_row.get("amount") or 0.0)
-        ref_price = float(payload.get("ref_price") or payload.get("price") or order_row.get("price") or 0.0)
-
-        sig = str(signal_type or "").strip().lower()
-
-        # Map signal to action (include stop/tp/trailing aliases)
-        if sig in ("open_long", "add_long"):
-            action = "buy"
-        elif sig in ("close_long", "reduce_long", "close_long_stop", "close_long_profit", "close_long_trailing"):
-            action = "sell"
-        elif sig in ("open_short", "add_short"):
-            action = "sell"
-        elif sig in ("close_short", "reduce_short", "close_short_stop", "close_short_profit", "close_short_trailing"):
-            action = "buy"
-        else:
-            self._mark_failed(order_id=order_id, error=f"mt5_unsupported_signal:{signal_type}")
-            _console_print(f"[worker] MT5 order rejected: strategy_id={strategy_id} pending_id={order_id} unsupported signal {signal_type}")
-            _notify_live_best_effort(status="failed", error=f"mt5_unsupported_signal:{signal_type}")
-            return
-
-        try:
-            # Ensure client is connected before placing order
-            if not client.connected:
-                logger.warning(f"MT5 client not connected, attempting reconnect: strategy_id={strategy_id}, pending_id={order_id}")
-                if not client.connect():
-                    self._mark_failed(order_id=order_id, error="mt5_connection_failed")
-                    _console_print(f"[worker] MT5 connection failed: strategy_id={strategy_id} pending_id={order_id}")
-                    _notify_live_best_effort(status="failed", error="mt5_connection_failed")
-                    return
-            
-            # Normalize symbol before placing order (MT5 requires specific format)
-            from app.services.mt5_trading.symbols import normalize_symbol
-            normalized_symbol = normalize_symbol(symbol)
-            
-            # Place market order via MT5
-            result = client.place_market_order(
-                symbol=normalized_symbol,
-                side=action,
-                volume=amount,
-                comment="QuantDinger",
-            )
-
-            if not result.success:
-                self._mark_failed(order_id=order_id, error=f"mt5_order_failed:{result.message}")
-                _console_print(f"[worker] MT5 order failed: strategy_id={strategy_id} pending_id={order_id} err={result.message}")
-                _notify_live_best_effort(status="failed", error=f"mt5_order_failed:{result.message}")
-                append_strategy_log(strategy_id, "error", f"MT5 order failed ({symbol} {signal_type}): {result.message}")
-                return
-
-            filled = float(result.filled or 0.0)
-            avg_price = float(result.price or 0.0)
-            exchange_order_id = str(result.order_id or "")
-
-            if avg_price <= 0 and ref_price > 0:
-                logger.warning(f"[worker] MT5 order avg_price=0, using ref_price={ref_price} as fallback: strategy_id={strategy_id} pending_id={order_id}")
-                avg_price = ref_price
-            if filled <= 0:
-                logger.warning(f"[worker] MT5 order filled=0, using amount={amount} as fallback: strategy_id={strategy_id} pending_id={order_id}")
-                filled = amount
-
-            executed_at = int(time.time())
-
-            # Mark order as sent
-            self._mark_sent(
-                order_id=order_id,
-                note="mt5_order_sent",
-                exchange_id="mt5",
-                exchange_order_id=exchange_order_id,
-                exchange_response_json=json.dumps(result.raw or {}, ensure_ascii=False),
-                filled=filled,
-                avg_price=avg_price,
-                executed_at=executed_at,
-            )
-            _console_print(f"[worker] MT5 order sent: strategy_id={strategy_id} pending_id={order_id} order_id={exchange_order_id} filled={filled} avg={avg_price}")
-
-            # Record trade and update position
-            try:
-                if filled > 0 and avg_price > 0:
-                    logger.info(
-                        f"MT5 record begin: pending_id={order_id} strategy_id={strategy_id} symbol={symbol} "
-                        f"signal={signal_type} filled={filled} avg_price={avg_price}"
-                    )
-                    profit, _pos = apply_fill_to_local_position(
-                        strategy_id=strategy_id,
-                        symbol=str(symbol),
-                        signal_type=str(signal_type),
-                        filled=filled,
-                        avg_price=avg_price,
-                    )
-                    record_trade(
-                        strategy_id=strategy_id,
-                        symbol=str(symbol),
-                        trade_type=str(signal_type),
-                        price=avg_price,
-                        amount=filled,
-                        commission=0.0,  # MT5 commission is complex, skip for now
-                        commission_ccy="USD",
-                        profit=profit,
-                    )
-                    logger.info(f"MT5 record done: pending_id={order_id} strategy_id={strategy_id} symbol={symbol}")
-                    _pstr = f", profit={profit:.4f}" if profit is not None else ""
-                    append_strategy_log(
-                        strategy_id, "trade",
-                        f"Trade executed: {signal_type} {symbol} filled={filled:.6f} @ {avg_price:.6f}{_pstr} (exchange=mt5)",
-                    )
-            except Exception as e:
-                logger.warning(f"MT5 record_trade/update_position failed: pending_id={order_id}, err={e}")
-
-            # Notify success
-            _notify_live_best_effort(
-                status="sent",
-                exchange_id="mt5",
-                exchange_order_id=exchange_order_id,
-                price_hint=avg_price,
-                amount_hint=filled,
-            )
-
-        except Exception as e:
-            logger.error(f"MT5 order execution failed: pending_id={order_id}, strategy_id={strategy_id}, err={e}")
-            self._mark_failed(order_id=order_id, error=f"mt5_exception:{e}")
-            _console_print(f"[worker] MT5 order exception: strategy_id={strategy_id} pending_id={order_id} err={e}")
-            _notify_live_best_effort(status="failed", error=str(e))
-            append_strategy_log(strategy_id, "error", f"MT5 order exception ({symbol} {signal_type}): {e}")
-
     def _mark_sent(
         self,
         order_id: int,
@@ -2762,42 +2747,142 @@ class PendingOrderWorker:
         filled: float = 0.0,
         avg_price: float = 0.0,
         executed_at: Optional[int] = None,
+        final_filled: bool = False,
+        client_order_id: str = "",
     ) -> None:
+        exchange_response_json = _redact_exchange_json(exchange_response_json)
         with get_db_connection() as db:
             cur = db.cursor()
             # Use NOW() for timestamp fields; executed_at is set to NOW() if provided, else NULL
             cur.execute(
                 """
                 UPDATE pending_orders
-                SET status = 'sent',
+                SET status = CASE WHEN status = 'filled' OR %s THEN 'filled' ELSE 'sent' END,
                     last_error = %s,
                     dispatch_note = %s,
                     sent_at = NOW(),
-                    executed_at = CASE WHEN %s THEN NOW() ELSE NULL END,
+                    executed_at = CASE WHEN %s THEN COALESCE(executed_at, NOW()) ELSE executed_at END,
                     exchange_id = %s,
+                    client_order_id = COALESCE(NULLIF(%s, ''), client_order_id),
                     exchange_order_id = %s,
                     exchange_response_json = %s,
-                    filled = %s,
-                    avg_price = %s,
+                    filled = GREATEST(COALESCE(filled, 0), %s),
+                    avg_price = CASE
+                        WHEN COALESCE(filled, 0) > %s AND COALESCE(avg_price, 0) > 0 THEN avg_price
+                        ELSE %s
+                    END,
                     updated_at = NOW()
                 WHERE id = %s
                 """,
                 (
+                    bool(final_filled),
                     "",
                     str(note or ""),
                     executed_at is not None,  # Boolean flag for CASE WHEN
                     str(exchange_id or ""),
+                    str(client_order_id or ""),
                     str(exchange_order_id or ""),
                     str(exchange_response_json or ""),
+                    float(filled or 0.0),
                     float(filled or 0.0),
                     float(avg_price or 0.0),
                     int(order_id),
                 ),
             )
+            cur.execute(
+                """
+                UPDATE strategy_order_intents soi
+                SET status = CASE
+                        WHEN %s THEN 'filled'
+                        WHEN %s > 0 THEN 'partially_filled'
+                        ELSE 'submitted'
+                    END,
+                    exchange_order_id = COALESCE(NULLIF(po.exchange_order_id, ''), soi.exchange_order_id),
+                    updated_at = NOW()
+                FROM pending_orders po
+                WHERE po.id = %s
+                  AND po.order_intent_id = soi.id
+                """,
+                (bool(final_filled), float(filled or 0.0), int(order_id)),
+            )
             db.commit()
             cur.close()
+        self._register_pending_order_binding(
+            order_id=order_id,
+            client_order_id=client_order_id,
+            exchange_order_id=exchange_order_id,
+            exchange_id=exchange_id,
+            observed_filled=filled,
+        )
+
+    @staticmethod
+    def _unrecorded_pending_fill(order_id: int, cumulative_filled: float) -> float:
+        """Prevent the immediate REST result racing the private stream event."""
+        if int(order_id or 0) <= 0:
+            return max(0.0, float(cumulative_filled or 0.0))
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(amount), 0) AS recorded
+                    FROM qd_strategy_trades
+                    WHERE pending_order_id = %s
+                    """,
+                    (int(order_id),),
+                )
+                row = cur.fetchone() or {}
+                cur.close()
+            return max(0.0, float(cumulative_filled or 0.0) - float(row.get("recorded") or 0.0))
+        except Exception:
+            return max(0.0, float(cumulative_filled or 0.0))
+
+    def _register_pending_order_binding(
+        self,
+        *,
+        order_id: int,
+        client_order_id: str,
+        exchange_order_id: str,
+        exchange_id: str = "",
+        market_type: str = "",
+        observed_filled: float = 0.0,
+    ) -> None:
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute("SELECT * FROM pending_orders WHERE id = %s", (int(order_id),))
+                row = cur.fetchone()
+                cur.close()
+            if not row:
+                return
+            row = dict(row)
+            payload = json.loads(str(row.get("payload_json") or "{}")) or {}
+            from app.services.execution_streams.repository import ExecutionEventRepository
+
+            ExecutionEventRepository().register_binding(
+                credential_id=int(row.get("credential_id") or payload.get("credential_id") or 0),
+                exchange_id=str(exchange_id or row.get("exchange_id") or ""),
+                market_type=str(market_type or row.get("market_type") or payload.get("market_type") or "swap"),
+                owner_type="pending_order",
+                owner_id=int(order_id),
+                user_id=int(row.get("user_id") or 1),
+                strategy_id=int(row.get("strategy_id") or payload.get("strategy_id") or 0),
+                pending_order_id=int(order_id),
+                strategy_run_id=int(row.get("strategy_run_id") or payload.get("strategy_run_id") or 0),
+                order_intent_id=int(row.get("order_intent_id") or payload.get("order_intent_id") or 0),
+                symbol=str(row.get("symbol") or payload.get("symbol") or ""),
+                signal_type=str(row.get("signal_type") or payload.get("signal_type") or ""),
+                client_order_id=str(client_order_id or row.get("client_order_id") or ""),
+                exchange_order_id=str(exchange_order_id or row.get("exchange_order_id") or ""),
+                observed_filled=float(observed_filled or row.get("filled") or 0.0),
+            )
+        except Exception:
+            logger.debug("pending order binding registration failed id=%s", order_id, exc_info=True)
 
     def _mark_failed(self, order_id: int, error: str) -> None:
+        from app.services.live_trading.partner_attribution import redact_partner_attribution
+
+        error = str(redact_partner_attribution(str(error or "failed")))
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
@@ -2809,6 +2894,17 @@ class PendingOrderWorker:
                 WHERE id = %s
                 """,
                 (str(error or "failed"), int(order_id)),
+            )
+            cur.execute(
+                """
+                UPDATE strategy_order_intents soi
+                SET status = 'rejected',
+                    updated_at = NOW()
+                FROM pending_orders po
+                WHERE po.id = %s
+                  AND po.order_intent_id = soi.id
+                """,
+                (int(order_id),),
             )
             db.commit()
             cur.close()
@@ -2828,5 +2924,3 @@ class PendingOrderWorker:
             )
             db.commit()
             cur.close()
-
-
